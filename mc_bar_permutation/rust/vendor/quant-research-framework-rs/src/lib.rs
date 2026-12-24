@@ -72,7 +72,6 @@ pub const MIN_TRADES: usize = 10;
 pub const SMART_OPTIMIZATION: bool = true;
 const DRAWDOWN_CONSTRAINT: Option<f64> = None;
 const USE_MONTE_CARLO: bool = true;
-const MC_RUNS: usize = 1000;
 const MC_MODE: MonteCarloMode = MonteCarloMode::Resampling;
 const MC_SEED: u64 = 42;
 const USE_SL: bool = true;
@@ -83,11 +82,33 @@ pub const OPTIMIZE_RRR: bool = true;
 pub const USE_WFO: bool = true;
 const WFO_TRIGGER_MODE: &str = "candles";
 pub const WFO_TRIGGER_VAL: usize = 5000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WfoWindowMode {
+    Rolling,
+    Expanding,
+}
+
+impl WfoWindowMode {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "rolling" => Ok(Self::Rolling),
+            "expanding" => Ok(Self::Expanding),
+            _ => Err(format!(
+                "BT_WFO_WINDOW_MODE must be 'rolling' or 'expanding'; got {value:?}"
+            )),
+        }
+    }
+}
 const FAST_EMA_SPAN: usize = 20;
 
-// Forex mode: when true, funding fees are skipped (FX brokers don't charge
-// crypto-style perpetual funding). PnL semantics follow the Python reference.
+// Forex mode: the stop, target and slippage are distances in pips, results are
+// in R (one R = the loss at the stop distance) and there is no funding. The
+// default stop is wide enough for hourly bars of the major pairs, whose median
+// range is about 13 pips. Switch it on with `Config::with_forex`.
 const USE_FOREX: bool = false;
+const FOREX_SL_PIPS: f64 = 30.0;
+const FOREX_TP_PIPS: f64 = 90.0;
 /// Sharpe convention. false = per-trade statistic (default, unchanged);
 /// true = standard bar-based calendar-time Sharpe on the mark-to-market equity
 /// curve. Mirrors Python `SHARPE_MODE` ("trade" | "bar").
@@ -269,8 +290,14 @@ pub struct Config {
     pub fee_pct: f64,
     pub slippage_pct: f64,
     pub oos_candles: usize,
+    pub wfo_window_mode: WfoWindowMode,
     pub position_size: f64,
+    /// Set through `with_forex`, which also sets the target and the R units.
     pub use_forex: bool,
+    /// Forex mode's stop distance in pips.
+    pub forex_sl_pips: f64,
+    /// Forex mode's target in pips, copied to `tp_percentage` by `with_forex`.
+    pub forex_tp_pips: f64,
     /// false = per-trade Sharpe (default); true = bar-based standard Sharpe.
     pub sharpe_bar: bool,
     /// Run completed-trade Monte Carlo diagnostics on the first IS sample.
@@ -285,6 +312,8 @@ pub struct Config {
     pub use_sessions: bool,
     pub session_start_hour: u32,
     pub session_end_hour: u32,
+    /// Split the test period into two halves, OOS1 and OOS2: both are
+    /// reported and the stress tests run on OOS1.
     pub use_oos2: bool,
     /// When true, the backtest core skips the first 200 bars of each
     /// segment (warm-up), mirrors Python's `use_regime` flag passed to
@@ -309,24 +338,15 @@ pub struct Config {
     /// field is reserved so the Config surface stays symmetric and
     /// strategies can be ported without API churn when confluence lands.
     pub mask_exits: bool,
-    /// Legacy RRR-side bug toggle. Default false (corrected code path).
-    /// Set true to reproduce numerical results of versions <= v0.2.4
-    /// where the optimiser's side comparison always took the short
-    /// branch. See CHANGELOG v0.3.1 / Python v0.2.5.
-    pub legacy_side_bug: bool,
     /// maximum hold period in bars. 0 = no force-close
     /// (engine behaves as pre-#46). When > 0, the kernel emits a code-2
     /// / code-4 close at bar i for any open position with
     /// `(i - ent_bar) >= max_hold_bars`. Priority: news/session >
     /// hold-period > SL/TP intrabar > signal-driven.
     pub max_hold_bars: usize,
-    /// Crypto-path gap-handling clamp. Default false (existing behaviour).
-    /// When true, every realized trade's pnl-before-costs in the crypto
-    /// path is clipped to [-1R, +RRR*R] where R = entry_price *
-    /// sl_percentage / 100. Mirrors the R-unit clamping that forex mode
-    /// applies unconditionally, so a bar that gaps through SL/TP cannot
-    /// record a loss larger than 1R or a gain larger than the configured
-    /// RRR. No effect when use_forex is true.
+    /// Clip every trade's P&L before costs to [-1R, +RRR*R], where R is the
+    /// stop distance times the quantity. Default false: a bar that opens
+    /// beyond the stop books its real loss.
     pub clamp_results: bool,
     // ---- IS isosurface emit ----
     pub emit_opt_surface: bool,
@@ -339,21 +359,29 @@ pub struct Config {
 }
 impl Config {
     pub fn new() -> Self {
-        let oos = if USE_OOS2 { OOS_CANDLES_BASE * 2 } else { OOS_CANDLES_BASE };
+        let default_oos = if USE_OOS2 { OOS_CANDLES_BASE * 2 } else { OOS_CANDLES_BASE };
+        let oos = std::env::var("BT_OOS_CANDLES")
+            .map(|value| value.parse::<usize>().expect("BT_OOS_CANDLES must be a positive integer"))
+            .unwrap_or(default_oos);
+        let mc_mode = std::env::var("BT_MC_MODE")
+            .map(|value| MonteCarloMode::parse(&value).unwrap_or_else(|error| panic!("{error}")))
+            .unwrap_or(MC_MODE);
+        let wfo_window_mode = std::env::var("BT_WFO_WINDOW_MODE")
+            .map(|value| WfoWindowMode::parse(&value).unwrap_or_else(|error| panic!("{error}")))
+            .unwrap_or(WfoWindowMode::Rolling);
+        let mc_runs = std::env::var("BT_MC_RUNS")
+            .map(|value| value.parse::<usize>().expect("BT_MC_RUNS must be a positive integer"))
+            .unwrap_or_else(|_| mc_mode.default_runs());
         Config { export_path: std::env::var("BT_EXPORT_PATH").unwrap_or_else(|_| "trade_list.csv".into()),
                  tp_percentage: TP_PERCENTAGE_DEFAULT, use_tp: USE_TP_DEFAULT, use_sl: USE_SL,
                  fee_pct: FEE_PCT_DEFAULT, slippage_pct: SLIPPAGE_PCT_DEFAULT,
-                 oos_candles: oos, position_size: RISK_AMOUNT,
-                 use_forex: USE_FOREX,
+                 oos_candles: oos, wfo_window_mode, position_size: RISK_AMOUNT,
+                 use_forex: USE_FOREX, forex_sl_pips: FOREX_SL_PIPS, forex_tp_pips: FOREX_TP_PIPS,
                  sharpe_bar: std::env::var("BT_SHARPE_MODE").map(|v| v == "bar").unwrap_or(SHARPE_BAR),
                  use_monte_carlo: std::env::var("BT_USE_MONTE_CARLO")
                      .map(|v| v != "0" && v != "false").unwrap_or(USE_MONTE_CARLO),
-                 mc_mode: std::env::var("BT_MC_MODE")
-                     .map(|value| MonteCarloMode::parse(&value).unwrap_or_else(|error| panic!("{error}")))
-                     .unwrap_or(MC_MODE),
-                 mc_runs: std::env::var("BT_MC_RUNS")
-                     .map(|value| value.parse::<usize>().expect("BT_MC_RUNS must be a positive integer"))
-                     .unwrap_or(MC_RUNS),
+                 mc_mode,
+                 mc_runs,
                  mc_seed: std::env::var("BT_MC_SEED")
                      .map(|value| value.parse::<u64>().expect("BT_MC_SEED must be a non-negative integer"))
                      .unwrap_or(MC_SEED),
@@ -362,7 +390,6 @@ impl Config {
                  session_end_hour: SESSION_END_HOUR,
                  use_oos2: USE_OOS2, use_regime_seg: false, pip_size: 0.0001,
                  account_size: ACCOUNT_SIZE, mask_exits: false,
-                 legacy_side_bug: false,
                  max_hold_bars: 0, clamp_results: false,
                  emit_opt_surface: std::env::var("EMIT_OPT_SURFACE")
                      .map(|v| v == "1" || v == "true").unwrap_or(false),
@@ -371,7 +398,27 @@ impl Config {
                  sl_override: None,
                  funding_fee: FUNDING_FEE }
     }
-    pub fn with_forex(mut self, on: bool) -> Self { self.use_forex = on; self }
+    /// Forex mode with the stop and target of `forex_sl_pips` and
+    /// `forex_tp_pips`, and account and position set to 1 (one R). Set those
+    /// two fields first. `with_forex(false)` returns to the default account,
+    /// position and target.
+    pub fn with_forex(mut self, on: bool) -> Self {
+        if on {
+            self.tp_percentage = self.forex_tp_pips;
+            self.position_size = 1.0;
+            self.account_size = 1.0;
+        } else if self.use_forex {
+            self.tp_percentage = TP_PERCENTAGE_DEFAULT;
+            self.position_size = RISK_AMOUNT;
+            self.account_size = ACCOUNT_SIZE;
+        }
+        self.use_forex = on;
+        self
+    }
+    pub fn with_wfo_window_mode(mut self, mode: WfoWindowMode) -> Self {
+        self.wfo_window_mode = mode;
+        self
+    }
     /// Switch the reported Sharpe to the standard bar-based calendar-time
     /// convention (default off = per-trade statistic).
     pub fn with_sharpe_bar(mut self, on: bool) -> Self { self.sharpe_bar = on; self }
@@ -386,15 +433,8 @@ impl Config {
         self
     }
     pub fn with_monte_carlo_seed(mut self, seed: u64) -> Self { self.mc_seed = seed; self }
-    /// Forex defaults: position_size = account_size = 1.0 (R-unit
-    /// reporting), use_forex = true. Mirrors Python's module-level
-    /// FOREX_MODE setup at import time.
-    pub fn with_forex_defaults(mut self) -> Self {
-        self.use_forex = true;
-        self.position_size = 1.0;
-        self.account_size = 1.0;
-        self
-    }
+    /// Same as `with_forex(true)`.
+    pub fn with_forex_defaults(self) -> Self { self.with_forex(true) }
     /// Set `pip_size` from the dataset path, mirroring the Python
     /// reference's import-time `PIP_SIZE` resolution. Chain after
     /// `with_forex_defaults` so JPY-quoted pairs size correctly:
@@ -412,7 +452,6 @@ impl Config {
         self
     }
     pub fn with_mask_exits(mut self, on: bool) -> Self { self.mask_exits = on; self }
-    pub fn with_legacy_side_bug(mut self, on: bool) -> Self { self.legacy_side_bug = on; self }
     /// cap the number of bars a position can be held.
     /// 0 (default) disables; >0 makes the kernel force-close at bar i
     /// when `(i - ent_bar) >= max_hold_bars`. Mirrors Python's
@@ -421,11 +460,25 @@ impl Config {
         self.max_hold_bars = n;
         self
     }
-    /// Enable crypto-path R-clamp for gap-prone instruments. No-op in forex
-    /// mode (forex already clamps). See `Config::clamp_results` docs.
+    /// See `Config::clamp_results`.
     pub fn with_clamp_results(mut self, on: bool) -> Self { self.clamp_results = on; self }
     pub fn with_emit_opt_surface(mut self, on: bool) -> Self { self.emit_opt_surface = on; self }
     pub fn with_emit_opt_surface_sl(mut self, on: bool) -> Self { self.emit_opt_surface_sl = on; self }
+    /// The stop distance, in the units of `tp_percentage`: a percentage of
+    /// the entry price, or pips in forex mode.
+    fn stop(&self) -> f64 {
+        self.sl_override.unwrap_or(if self.use_forex { self.forex_sl_pips } else { SL_PERCENTAGE })
+    }
+    /// The same configuration with the target at `rrr` times the stop.
+    /// `None` keeps the configured target.
+    fn with_rrr(&self, rrr: Option<usize>) -> Self {
+        let mut cfg = self.clone();
+        if let Some(rrr) = rrr {
+            cfg.tp_percentage = rrr as f64 * self.stop();
+            cfg.use_tp = true;
+        }
+        cfg
+    }
     fn fee_rate(&self) -> f64 { self.fee_pct / 100.0 }
     fn slip(&self) -> f64 { self.slippage_pct * 0.01 }
     fn funding_rate(&self) -> f64 { self.funding_fee / 100.0 }
@@ -678,49 +731,54 @@ fn parse_signals_for(raw: &[i8], bars: &[Bar], cfg: &Config) -> Vec<i8> {
 // ============================================================================
 // 5. BACKTEST CORE
 // ============================================================================
-fn backtest_core(bars: &[Bar], sig: &[i8], cfg: &Config, use_sl: bool) -> (Vec<Trade>, Metrics, Vec<f64>, Vec<f64>) {
+/// An open position and what it has cost so far.
+struct Position {
+    side: i8,
+    bar: usize,
+    price: f64,
+    qty: f64,
+    fee: f64,
+    funding: f64,
+    /// Target distance, fixed when the position opens.
+    target: f64,
+}
+
+/// Net P&L of a trade. With `clamp_results`, P&L before costs is clipped to
+/// [-1R, +RRR*R], where R is the stop distance times the quantity.
+fn net_pnl(p: &Position, exit_price: f64, costs: f64, stop: f64, cfg: &Config) -> f64 {
+    let gain = if p.side == 1 { exit_price - p.price } else { p.price - exit_price };
+    if cfg.clamp_results && stop > 0.0 {
+        let r_size = if cfg.use_forex { stop } else { p.price * (stop / 100.0) };
+        let r_value = (gain / r_size).max(-1.0).min(p.target / stop);
+        r_value * p.qty * r_size - costs
+    } else {
+        p.qty * gain - costs
+    }
+}
+
+/// `targets` gives the target distance per bar, in the units of
+/// `tp_percentage`; a trade keeps the one of its entry bar.
+fn backtest_core(bars: &[Bar], sig: &[i8], cfg: &Config, targets: Option<&[f64]>) -> (Vec<Trade>, Metrics, Vec<f64>, Vec<f64>) {
     let n = bars.len();
     let fee_rate = cfg.fee_rate();
     let funding_rate = cfg.funding_rate();
-    // Forex switches sizing to 1 R-unit, slip to pip-distance, SL/TP to pip-distance.
+    // In forex mode the stop, target and slippage are pip distances and one
+    // unit of risk is 1 R.
+    let unit = if cfg.use_forex { cfg.pip_size } else { 1.0 };
+    let stop = cfg.stop() * unit;
+    assert!(!cfg.use_forex || stop > 0.0, "forex mode needs a stop distance: 1 R is the loss at the stop");
     let position_size = if cfg.use_forex { 1.0 } else { cfg.position_size };
-    let pip_size = cfg.pip_size;
-    let slip = if cfg.use_forex { cfg.slippage_pct * pip_size } else { cfg.slip() };
-    // surface SL sweep substitutes a per-cell stop via cfg.sl_override
-    // (always None on default/parity paths, so this is a no-op there).
-    let sl_base = cfg.sl_override.unwrap_or(SL_PERCENTAGE);
-    let sl_perc = if cfg.use_forex { sl_base * pip_size } else { sl_base };
-    let tp_perc = if cfg.use_forex { cfg.tp_percentage * pip_size } else { cfg.tp_percentage };
-    let rrr_fx = if cfg.use_forex && sl_perc > 0.0 { tp_perc / sl_perc } else { 1.0 };
-    let stop_pips_fx = if cfg.use_forex { sl_perc / pip_size } else { 1.0 };
-
-    // Closure to compute exit PnL, forex uses pip-based capped R units;
-    // crypto uses dollar qty * price diff. Both deduct entry+exit fees and
-    // (crypto only) any accumulated funding.
-    let pnl_for = |side: i8, entry_p: f64, exit_p: f64,
-                    qty_v: f64, fee_e: f64, fee_x: f64, funding_v: f64| -> f64 {
-        if cfg.use_forex {
-            let price_move = if side == 1 { exit_p - entry_p } else { entry_p - exit_p };
-            let price_move_pips = price_move / pip_size;
-            let trade_res = ((price_move_pips / (rrr_fx * stop_pips_fx)) * rrr_fx)
-                .max(-1.0).min(rrr_fx);
-            trade_res * position_size - (fee_e + fee_x)
-        } else {
-            let direction = if side == 1 { exit_p - entry_p } else { entry_p - exit_p };
-            if cfg.clamp_results && sl_perc > 0.0 {
-                // Crypto-path R-clamp. 1R per-trade = qty * entry_p * sl_perc/100.
-                // Mirrors the forex closure's trade_res clip so gap-prone
-                // instruments cannot exceed [-1R, +RRR*R] regardless of how
-                // far past SL/TP the bar opens.
-                let rrr_crypto = tp_perc / sl_perc;
-                let r_size_per_unit = entry_p * (sl_perc / 100.0);
-                let r_value = direction / r_size_per_unit;
-                let clipped = r_value.max(-1.0).min(rrr_crypto);
-                clipped * qty_v * r_size_per_unit - (fee_e + fee_x + funding_v)
-            } else {
-                qty_v * direction - (fee_e + fee_x + funding_v)
-            }
-        }
+    let slip = if cfg.use_forex { cfg.slippage_pct * unit } else { cfg.slip() };
+    // Price of an order after slippage; `direction` is 1 to buy, -1 to sell.
+    // Slippage is a price distance in forex mode, a fraction of price otherwise.
+    let fill = |price: f64, direction: f64| {
+        if cfg.use_forex { price + direction * slip } else { price * (1.0 + direction * slip) }
+    };
+    // Price at a distance from the entry: additive in forex mode, a
+    // percentage otherwise.
+    let level = |price: f64, direction: f64, distance: f64| {
+        if cfg.use_forex { price + direction * distance }
+        else { price * (1.0 + direction * distance / 100.0) }
     };
 
     let funding_mask: Vec<bool> = if cfg.use_forex {
@@ -750,23 +808,47 @@ fn backtest_core(bars: &[Bar], sig: &[i8], cfg: &Config, use_sl: bool) -> (Vec<T
 
     let mut trades: Vec<Trade> = Vec::new();
     let mut equity_list: Vec<f64> = vec![cfg.account_size];
-    let mut funding_acc = 0.0f64;
-    let mut open_pos: i8 = 0;
-    let mut ent_bar: i32 = -1;
-    let mut entry_price = 0.0f64;
-    let mut qty = 0.0f64;
-    let mut fee_entry = 0.0f64;
+
+    let open = |side: i8, idx: usize| -> Position {
+        let price = fill(bars[idx].open, side as f64);
+        let (qty, fee) = if cfg.use_forex {
+            // A move of the stop distance is worth one unit of risk.
+            let qty = position_size / stop;
+            (qty, qty * price * fee_rate)
+        } else {
+            (position_size / price, position_size * fee_rate)
+        };
+        let target = targets.map_or(cfg.tp_percentage, |t| t[idx]) * unit;
+        Position { side, bar: idx, price, qty, fee, funding: 0.0, target }
+    };
+    // Close at `price` before slippage and book the trade.
+    let mut close = |p: Position, idx: usize, price: f64| {
+        let exit_price = fill(price, -(p.side as f64));
+        let fee_exit = p.qty * exit_price * fee_rate;
+        let pnl = net_pnl(&p, exit_price, p.fee + fee_exit + p.funding, stop, cfg);
+        let (fee, slippage, funding, gross_pnl) = decompose_costs(
+            p.side, p.price, exit_price, p.qty, p.fee, fee_exit, p.funding, slip,
+            cfg.use_forex, pnl);
+        trades.push(Trade { side: p.side, entry_idx: p.bar as i32, exit_idx: idx as i32,
+            entry_price: p.price, exit_price, qty: p.qty, pnl, leg_id: 0,
+            trade_group_id: trades.len() as u64, fee, slippage, funding,
+            gross_pnl, net_pnl: pnl });
+        let last_eq = *equity_list.last().unwrap();
+        equity_list.push(last_eq + pnl);
+    };
+    let mut position: Option<Position> = None;
 
     for idx in 0..n {
         // Match Python's `for idx in session_idxs:` behaviour, out-of-session
         // bars are skipped entirely so neither funding, SL/TP, nor entries fire.
         if cfg.use_sessions && !in_session[idx] { continue; }
 
-        if open_pos != 0 && funding_mask[idx] {
-            // Accrued here, charged once: it is part of the trade's net PnL,
-            // which is what moves equity when the position closes.
-            let fee_f = qty * bars[idx].open * funding_rate;
-            funding_acc += fee_f;
+        if funding_mask[idx] {
+            if let Some(p) = &mut position {
+                // Accrued here, charged once: it is part of the trade's net PnL,
+                // which is what moves equity when the position closes.
+                p.funding += p.qty * bars[idx].open * funding_rate;
+            }
         }
         let mut code = sig[idx];
 
@@ -775,208 +857,54 @@ fn backtest_core(bars: &[Bar], sig: &[i8], cfg: &Config, use_sl: bool) -> (Vec<T
         // use; otherwise this is a no-op. See `Config::use_regime_seg`.
         if cfg.use_regime_seg && idx < 200 { continue; }
 
-        // Session-end handling (roadmap item 08, match Python
-        // `_backtest_numba_core` exactly). On the last in-session bar of the
-        // NY day: force-close any open position (exit at open) and NEVER
-        // open or flip. Python sets `code = 2/4` UNCONDITIONALLY when a
-        // position is open (overriding any flip signal on that bar) and
-        // `code = 0` when flat (its `if use_sessions and code in (1,3) and
-        // end_bar_flag: code = 0`, which blocks a new entry). The prior Rust
-        // guards (`code != 3` / `code != 1`) let an opposite-flip entry slip
-        // through, and there was no flat-entry block at all, so Rust opened
-        // positions on the closing bar that Python suppresses, inflating the
-        // trade count under the forex+session combo.
-        let end_bar_flag = cfg.use_sessions && session_end_bar[idx];
-        if end_bar_flag {
-            code = if open_pos == 1 { 2 } else if open_pos == -1 { 4 } else { 0 };
-        } else if cfg.max_hold_bars > 0 && open_pos != 0 && code != 2 && code != 4 {
-            // hold-period force-close (only when not a session-end
-            // bar, session-end takes precedence, matching Python's elif).
-            let held = (idx as i64) - (ent_bar as i64);
-            if held >= cfg.max_hold_bars as i64 {
-                code = if open_pos == 1 { 2 } else { 4 };
+        // On the last in-session bar of the NY day an open position is closed
+        // at the open, whatever the signal, and no position is opened. Same
+        // rule as Python's `_backtest_numba_core`.
+        let close_code = position.as_ref().map_or(0, |p| if p.side == 1 { 2 } else { 4 });
+        if cfg.use_sessions && session_end_bar[idx] {
+            code = close_code;
+        } else if cfg.max_hold_bars > 0 && code != 2 && code != 4 {
+            // Holding limit; the session end takes precedence.
+            if position.as_ref().is_some_and(|p| idx - p.bar >= cfg.max_hold_bars) {
+                code = close_code;
             }
         }
         let price_open = bars[idx].open;
 
-        if code == 1 {
-            if open_pos == -1 {
-                let exit_price = price_open * (1.0 + slip);
-                let fee_exit = qty * exit_price * fee_rate;
-                let pnl = pnl_for(-1, entry_price, exit_price, qty, fee_entry, fee_exit, funding_acc);
-                // cost decomposition.
-                let (fee_v, slip_v, fund_v, gross_v) = decompose_costs(
-                    -1, entry_price, exit_price, qty,
-                    fee_entry, fee_exit, funding_acc, slip,
-                    cfg.use_forex, pnl);
-                funding_acc = 0.0;
-                let tgid = trades.len() as u64;
-                trades.push(Trade { side: -1, entry_idx: ent_bar, exit_idx: idx as i32,
-                    entry_price, exit_price, qty, pnl, leg_id: 0, trade_group_id: tgid,
-                    fee: fee_v, slippage: slip_v, funding: fund_v,
-                    gross_pnl: gross_v, net_pnl: pnl });
-                let last_eq = *equity_list.last().unwrap();
-                equity_list.push(last_eq + pnl);
-                open_pos = 0;
-            }
-            if open_pos == 0 {
-                fee_entry = position_size * fee_rate;
-                entry_price = price_open * (1.0 + slip);
-                qty = position_size / entry_price;
-                open_pos = 1; ent_bar = idx as i32;
-            }
-        } else if code == 3 {
-            if open_pos == 1 {
-                let exit_price = price_open * (1.0 - slip);
-                let fee_exit = qty * exit_price * fee_rate;
-                let pnl = pnl_for(1, entry_price, exit_price, qty, fee_entry, fee_exit, funding_acc);
-                // cost decomposition.
-                let (fee_v, slip_v, fund_v, gross_v) = decompose_costs(
-                    1, entry_price, exit_price, qty,
-                    fee_entry, fee_exit, funding_acc, slip,
-                    cfg.use_forex, pnl);
-                funding_acc = 0.0;
-                let tgid = trades.len() as u64;
-                trades.push(Trade { side: 1, entry_idx: ent_bar, exit_idx: idx as i32,
-                    entry_price, exit_price, qty, pnl, leg_id: 0, trade_group_id: tgid,
-                    fee: fee_v, slippage: slip_v, funding: fund_v,
-                    gross_pnl: gross_v, net_pnl: pnl });
-                let last_eq = *equity_list.last().unwrap();
-                equity_list.push(last_eq + pnl);
-                open_pos = 0;
-            }
-            if open_pos == 0 {
-                fee_entry = position_size * fee_rate;
-                entry_price = price_open * (1.0 - slip);
-                qty = position_size / entry_price;
-                open_pos = -1; ent_bar = idx as i32;
-            }
-        } else if code == 2 && open_pos == 1 {
-            let exit_price = price_open * (1.0 - slip);
-            let fee_exit = qty * exit_price * fee_rate;
-            let pnl = pnl_for(1, entry_price, exit_price, qty, fee_entry, fee_exit, funding_acc);
-            // cost decomposition.
-            let (fee_v, slip_v, fund_v, gross_v) = decompose_costs(
-                1, entry_price, exit_price, qty,
-                fee_entry, fee_exit, funding_acc, slip,
-                cfg.use_forex, pnl);
-            funding_acc = 0.0;
-            let tgid = trades.len() as u64;
-            trades.push(Trade { side: 1, entry_idx: ent_bar, exit_idx: idx as i32,
-                entry_price, exit_price, qty, pnl, leg_id: 0, trade_group_id: tgid,
-                fee: fee_v, slippage: slip_v, funding: fund_v,
-                gross_pnl: gross_v, net_pnl: pnl });
-            let last_eq = *equity_list.last().unwrap();
-            equity_list.push(last_eq + pnl);
-            open_pos = 0;
-        } else if code == 4 && open_pos == -1 {
-            let exit_price = price_open * (1.0 + slip);
-            let fee_exit = qty * exit_price * fee_rate;
-            let pnl = pnl_for(-1, entry_price, exit_price, qty, fee_entry, fee_exit, funding_acc);
-            // cost decomposition.
-            let (fee_v, slip_v, fund_v, gross_v) = decompose_costs(
-                -1, entry_price, exit_price, qty,
-                fee_entry, fee_exit, funding_acc, slip,
-                cfg.use_forex, pnl);
-            funding_acc = 0.0;
-            let tgid = trades.len() as u64;
-            trades.push(Trade { side: -1, entry_idx: ent_bar, exit_idx: idx as i32,
-                entry_price, exit_price, qty, pnl, leg_id: 0, trade_group_id: tgid,
-                fee: fee_v, slippage: slip_v, funding: fund_v,
-                gross_pnl: gross_v, net_pnl: pnl });
-            let last_eq = *equity_list.last().unwrap();
-            equity_list.push(last_eq + pnl);
-            open_pos = 0;
-        }
+        // 1 = long, 3 = short: close the opposite position, open if flat.
+        // 2 = exit long, 4 = exit short.
+        let (closes, opens) = match code { 1 => (-1, 1), 3 => (1, -1), 2 => (1, 0), 4 => (-1, 0), _ => (0, 0) };
+        if let Some(p) = position.take_if(|p| p.side == closes) { close(p, idx, price_open); }
+        if opens != 0 && position.is_none() { position = Some(open(opens, idx)); }
 
-        // SL/TP check, additive in forex (sl_perc/tp_perc are pre-converted
-        // to pip-distance fractions when use_forex), multiplicative in crypto.
-        // Runs after the orders at this bar's open, on whatever position is
-        // then held, so a position opened on this bar is protected from its
-        // first bar and one closed at the open cannot also hit a level later
-        // in the same bar.
-        if open_pos != 0 {
-            let (sl_pr, tp_pr) = if cfg.use_forex {
-                let sl = if open_pos == 1 { entry_price - sl_perc } else { entry_price + sl_perc };
-                let tp = if open_pos == 1 { entry_price + tp_perc } else { entry_price - tp_perc };
-                (sl, tp)
-            } else {
-                let sl = if open_pos == 1 { entry_price * (1.0 - sl_perc/100.0) }
-                         else { entry_price * (1.0 + sl_perc/100.0) };
-                let tp = if open_pos == 1 { entry_price * (1.0 + tp_perc/100.0) }
-                         else { entry_price * (1.0 - tp_perc/100.0) };
-                (sl, tp)
-            };
-            let hit_sl = if open_pos == 1 { bars[idx].low <= sl_pr } else { bars[idx].high >= sl_pr };
-            let mut hit_tp = if open_pos == 1 { bars[idx].high >= tp_pr } else { bars[idx].low <= tp_pr };
-            if hit_sl && hit_tp { hit_tp = false; }
-            let is_sl_hit = if use_sl && hit_sl { Some(true) }
-                            else if cfg.use_tp && hit_tp { Some(false) }
-                            else { None };
-            if let Some(sl_hit) = is_sl_hit {
-                // The bar opened beyond the stop: the stop price was never
-                // available, so the fill is the open. A target passed at the
-                // open still fills at the target, the conservative side.
-                let raw_exit = if !sl_hit { tp_pr }
-                               else if ent_bar == idx as i32 { sl_pr }
-                               else if open_pos == 1 { sl_pr.min(price_open) }
-                               else { sl_pr.max(price_open) };
-                let exit_price = if open_pos == 1 { raw_exit * (1.0 - slip) }
-                                 else { raw_exit * (1.0 + slip) };
-                let fee_exit = qty * exit_price * fee_rate;
-                // For intrabar SL/TP hits in forex mode Python hard-codes
-                // pnl to -1 (SL) or +RRR (TP) in R-units rather than running
-                // the trade_res formula on the slippage-adjusted exit price.
-                // Match that exactly, otherwise Rust's formula-based exit
-                // accumulates a small slippage-floor bias across many trades.
-                let pnl = if cfg.use_forex {
-                    let r_unit = if sl_hit { -1.0 } else { rrr_fx };
-                    r_unit * position_size - (fee_entry + fee_exit)
-                } else {
-                    pnl_for(open_pos, entry_price, exit_price, qty, fee_entry, fee_exit, funding_acc)
-                };
-                // cost decomposition (capture funding before reset).
-                let (fee_v, slip_v, fund_v, gross_v) = decompose_costs(
-                    open_pos, entry_price, exit_price, qty,
-                    fee_entry, fee_exit, funding_acc, slip,
-                    cfg.use_forex, pnl);
-                funding_acc = 0.0;
-                let tgid = trades.len() as u64;
-                trades.push(Trade { side: open_pos, entry_idx: ent_bar, exit_idx: idx as i32,
-                    entry_price, exit_price, qty, pnl, leg_id: 0, trade_group_id: tgid,
-                    fee: fee_v, slippage: slip_v, funding: fund_v,
-                    gross_pnl: gross_v, net_pnl: pnl });
-                let last_eq = *equity_list.last().unwrap();
-                equity_list.push(last_eq + pnl);
-                open_pos = 0;
-            }
-        }
+        // SL/TP check. Runs after the orders at this bar's open, on whatever
+        // position is then held, so a position opened on this bar is
+        // protected from its first bar and one closed at the open cannot also
+        // hit a level later in the same bar.
+        let Some(p) = &position else { continue };
+        let side = p.side as f64;
+        let (sl_pr, tp_pr) = (level(p.price, -side, stop), level(p.price, side, p.target));
+        let bar = &bars[idx];
+        let hit_sl = cfg.use_sl && if p.side == 1 { bar.low <= sl_pr } else { bar.high >= sl_pr };
+        let hit_tp = cfg.use_tp && if p.side == 1 { bar.high >= tp_pr } else { bar.low <= tp_pr };
+        // Both levels inside one bar: the order is unknown, so the stop wins.
+        let exit = if hit_sl {
+            // The bar opened beyond the stop: the stop price was never
+            // available, so the fill is the open.
+            if p.bar == idx { sl_pr }
+            else if p.side == 1 { sl_pr.min(price_open) }
+            else { sl_pr.max(price_open) }
+        } else if hit_tp {
+            // A target passed at the open still fills at the target, the
+            // conservative side.
+            tp_pr
+        } else { continue };
+        close(position.take().unwrap(), idx, exit);
     }
 
-    // Force-close open trade at end of data, restored to match v1 framework
-    // and Python wrapper semantics (which both force-close on the last bar's
-    // open ± slip). The earlier no-force-close behavior gave better live/batch
-    // parity but broke 3-way parity with v1 Rust + Python framework on USDJPY
-    // (3 specs/15k) and BTC (1228 specs/15k). Restoring v1 semantics keeps the
-    // three frameworks fungible at the cost of the synthetic last-bar exit.
-    if open_pos != 0 {
-        let price_last = bars[n - 1].open;
-        let exit_price = if open_pos == 1 { price_last * (1.0 - slip) }
-                         else { price_last * (1.0 + slip) };
-        let fee_exit = qty * exit_price * fee_rate;
-        let pnl = pnl_for(open_pos, entry_price, exit_price, qty, fee_entry, fee_exit, funding_acc);
-        let (fee_v, slip_v, fund_v, gross_v) = decompose_costs(
-            open_pos, entry_price, exit_price, qty,
-            fee_entry, fee_exit, funding_acc, slip,
-            cfg.use_forex, pnl);
-        let tgid = trades.len() as u64;
-        trades.push(Trade { side: open_pos, entry_idx: ent_bar, exit_idx: (n-1) as i32,
-            entry_price, exit_price, qty, pnl, leg_id: 0, trade_group_id: tgid,
-            fee: fee_v, slippage: slip_v, funding: fund_v,
-            gross_pnl: gross_v, net_pnl: pnl });
-        let last_eq = *equity_list.last().unwrap();
-        equity_list.push(last_eq + pnl);
-    }
+    // A position still open at the end of the data closes at the last bar's
+    // open, as in the Python reference.
+    if let Some(p) = position { close(p, n - 1, bars[n - 1].open); }
 
     // Equity / returns scaling: forex normalises to position_size_fx (=1.0)
     // → eq_frac becomes cumulative R-units starting at 0; crypto normalises
@@ -1002,7 +930,7 @@ fn backtest_core(bars: &[Bar], sig: &[i8], cfg: &Config, use_sl: bool) -> (Vec<T
 }
 
 fn run_backtest(bars: &[Bar], sig: &[i8], cfg: &Config) -> (Vec<Trade>, Metrics, Vec<f64>, Vec<f64>) {
-    backtest_core(bars, sig, cfg, cfg.use_sl)
+    backtest_core(bars, sig, cfg, None)
 }
 
 #[derive(Clone, Debug)]
@@ -1056,7 +984,8 @@ pub fn benchmark_backtest(
 ) -> (Vec<Trade>, Metrics, Vec<f64>, Vec<f64>) {
     let mut cfg = cfg.clone();
     cfg.use_tp = false;
-    backtest_core(bars, sig, &cfg, false)
+    cfg.use_sl = false;
+    backtest_core(bars, sig, &cfg, None)
 }
 
 /// cost decomposition for a single trade leg. Returns
@@ -1066,8 +995,7 @@ pub fn benchmark_backtest(
 ///   `raw_entry = entry_price / (1 + slip)`  for long entry
 ///   `raw_exit  = exit_price  / (1 - slip)`  for long exit
 ///   (mirror for short)
-/// Forex returns `slippage = funding = 0` and `gross_pnl = pnl + fee`
-/// since R-unit pnl already folds slippage and funding into trade_res.
+/// In forex mode `slip` is a price distance, so `slippage = 2 * qty * slip`.
 fn decompose_costs(
     side_val: i8,
     entry_price: f64,
@@ -1082,7 +1010,8 @@ fn decompose_costs(
 ) -> (f64, f64, f64, f64) {
     let fee_total = fee_entry + fee_exit;
     if use_forex {
-        return (fee_total, 0.0, 0.0, pnl + fee_total);
+        let slippage = 2.0 * qty * slip;
+        return (fee_total, slippage, funding_acc, pnl + fee_total + slippage + funding_acc);
     }
     let (raw_entry, raw_exit) = if side_val == 1 {
         (entry_price / (1.0 + slip), exit_price / (1.0 - slip))
@@ -1134,6 +1063,22 @@ pub fn compute_metrics_for(rets: &[f64], eq_frac: &[f64], use_forex: bool) -> Me
     Metrics { trades: tc, roi, pf, win_rate: wr, exp, sharpe: shp, max_drawdown: dd, consistency, rrr: None }
 }
 
+/// Equity at every bar: `start`, plus the P&L of closed trades, plus the open
+/// position marked at the bar's close. Mirrors Python's `_bar_equity`.
+fn bar_equity(bars: &[Bar], trades: &[Trade], start: f64) -> Vec<f64> {
+    let n = bars.len();
+    let mut realized = vec![0.0f64; n];
+    let mut unreal = vec![0.0f64; n];
+    for t in trades {
+        if t.exit_idx < t.entry_idx { continue; }
+        let (e, x) = (t.entry_idx as usize, t.exit_idx as usize);
+        if x < n { realized[x..].iter_mut().for_each(|r| *r += t.pnl); }
+        let d = if t.side == 1 { 1.0 } else { -1.0 };
+        for i in e..x.min(n) { unreal[i] = d * t.qty * (bars[i].close - t.entry_price); }
+    }
+    realized.iter().zip(&unreal).map(|(r, u)| start + r + u).collect()
+}
+
 /// Standard calendar-time Sharpe on the per-bar mark-to-market equity curve.
 /// 1:1 with Python `_bar_based_sharpe` (parity): equity at every bar is
 /// account + realised PnL of closed trades + unrealised MtM of the open
@@ -1142,39 +1087,11 @@ pub fn compute_metrics_for(rets: &[f64], eq_frac: &[f64], use_forex: bool) -> Me
 fn bar_based_sharpe(bars: &[Bar], trades: &[Trade], cfg: &Config) -> f64 {
     let n = bars.len();
     if n < 3 || trades.is_empty() { return 0.0; }
-    let mut realized = vec![0.0f64; n];
-    let mut unreal = vec![0.0f64; n];
-    let (sl_dist, rrr) = if cfg.use_forex {
-        let sd = SL_PERCENTAGE * cfg.pip_size;
-        let r = if SL_PERCENTAGE != 0.0 { cfg.tp_percentage / SL_PERCENTAGE } else { 1.0 };
-        (sd, r)
-    } else { (0.0, 1.0) };
-    for t in trades {
-        if t.exit_idx < t.entry_idx { continue; }
-        let e = t.entry_idx as usize;
-        let x = t.exit_idx as usize;
-        if x < n { for k in x..n { realized[k] += t.pnl; } }
-        let d = if t.side == 1 { 1.0 } else { -1.0 };
-        for i in e..x.min(n) {
-            unreal[i] = if cfg.use_forex {
-                let r = if sl_dist != 0.0 { d * (bars[i].close - t.entry_price) / sl_dist } else { 0.0 };
-                r.max(-1.0).min(rrr) * cfg.position_size
-            } else {
-                d * t.qty * (bars[i].close - t.entry_price)
-            };
-        }
-    }
-    let mut ret: Vec<f64> = Vec::with_capacity(n);
-    if cfg.use_forex {
-        for i in 1..n { ret.push((realized[i] + unreal[i]) - (realized[i-1] + unreal[i-1])); }
-    } else {
-        let a = cfg.account_size;
-        for i in 1..n {
-            let prev = a + realized[i-1] + unreal[i-1];
-            ret.push(((a + realized[i] + unreal[i]) - prev) / prev);
-        }
-    }
-    let ret: Vec<f64> = ret.into_iter().filter(|r| r.is_finite()).collect();
+    let equity = bar_equity(bars, trades, if cfg.use_forex { 0.0 } else { cfg.account_size });
+    let ret = equity.windows(2).map(|w| {
+        if cfg.use_forex { w[1] - w[0] } else { (w[1] - w[0]) / w[0] }
+    });
+    let ret: Vec<f64> = ret.filter(|r| r.is_finite()).collect();
     if ret.len() < 2 { return 0.0; }
     let mean = ret.iter().sum::<f64>() / ret.len() as f64;
     let var = ret.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / ret.len() as f64;
@@ -1211,12 +1128,27 @@ fn lookback_range() -> Vec<usize> {
     (lo..hi).collect()
 }
 
-fn optimiser(bars: &[Bar], cfg: &mut Config, sig_fn: RawSignalsFn) -> (Option<usize>, Metrics) {
+/// Targets tried by the search, as multiples of the stop.
+const RRR_MULTIPLES: std::ops::RangeInclusive<usize> = 1..=3;
+
+/// Backtest each target multiple and keep the one with the highest net
+/// result, all costs included. The smallest multiple wins a tie. The chosen
+/// multiple is in `Metrics::rrr`. Mirrors Python's `_search_target`.
+fn search_target(bars: &[Bar], sig: &[i8], cfg: &Config) -> Metrics {
+    let mut best: Option<Metrics> = None;
+    for rrr in RRR_MULTIPLES {
+        let (_, mut met, _, _) = run_backtest(bars, sig, &cfg.with_rrr(Some(rrr)));
+        met.rrr = Some(rrr);
+        if best.as_ref().is_none_or(|b| met.roi > b.roi) { best = Some(met); }
+    }
+    best.unwrap()
+}
+
+fn optimiser(bars: &[Bar], cfg: &Config, sig_fn: RawSignalsFn) -> (Option<usize>, Metrics) {
     let all_lbs = lookback_range();
-    let close: Vec<f64> = bars.iter().map(|b| b.close).collect();
     let mut eval_cache: HashMap<usize, Option<(f64, usize, Metrics)>> = HashMap::new();
 
-    let evaluate = |lb: usize, cfg: &mut Config, cache: &mut HashMap<usize, Option<(f64, usize, Metrics)>>| -> Option<(f64, usize, Metrics)> {
+    let evaluate = |lb: usize, cache: &mut HashMap<usize, Option<(f64, usize, Metrics)>>| -> Option<(f64, usize, Metrics)> {
         if let Some(cached) = cache.get(&lb) { return cached.clone(); }
         let raw = sig_fn(bars, lb);
         let sig = parse_signals_for(&raw, bars, cfg);
@@ -1224,55 +1156,7 @@ fn optimiser(bars: &[Bar], cfg: &mut Config, sig_fn: RawSignalsFn) -> (Option<us
             let (_, m, _, _) = run_backtest(bars, &sig, cfg);
             m
         } else {
-            let old_tp = cfg.tp_percentage;
-            let old_use = cfg.use_tp;
-            cfg.tp_percentage = 5.0 * SL_PERCENTAGE;
-            cfg.use_tp = true;
-            let (probe_trades, _, _, _) = run_backtest(bars, &sig, cfg);
-            let mut peak_rs: Vec<f64> = Vec::new();
-            let mut close_rs_vec: Vec<f64> = Vec::new();
-            // Forex-mode mirror: Python's SL_PERCENTAGE global has been
-            // multiplied by PIP_SIZE at module-load time, so its forex value
-            // is sl_perc_const * pip_size. Apply the same scaling here so the
-            // RRR-probe `risk` denominator matches across engines.
-            let sl_for_risk = if cfg.use_forex { SL_PERCENTAGE * cfg.pip_size } else { SL_PERCENTAGE };
-            for t in &probe_trades {
-                let e = t.entry_idx as usize;
-                let x = t.exit_idx as usize;
-                if e >= close.len() || x >= close.len() { continue; }
-                let ep = close[e];
-                let risk = ep * sl_for_risk / 100.0;
-                if risk == 0.0 { continue; }
-                // RRR-probe side branching. Pre-v0.2.5 the engine used
-                // `side == 'long'` (str compared to int8, always false), so
-                // ALL trades took the short branch. Default now is the
-                // corrected `side == 1` test; cfg.legacy_side_bug = true
-                // reverts to the buggy code path for bit-equality with prior
-                // research.
-                let is_long = if cfg.legacy_side_bug { false } else { t.side == 1 };
-                let (peak_r, close_r) = if is_long {
-                    let peak = bars[e..=x].iter().map(|b| b.high).fold(f64::NEG_INFINITY, f64::max);
-                    (((peak - ep) / risk).min(3.0), (close[x] - ep) / risk)
-                } else {
-                    let trough = bars[e..=x].iter().map(|b| b.low).fold(f64::INFINITY, f64::min);
-                    (((ep - trough) / risk).min(3.0), (ep - close[x]) / risk)
-                };
-                peak_rs.push(peak_r);
-                close_rs_vec.push(close_r);
-            }
-            let mut best_rrr = 1usize;
-            let mut best_sum = f64::NEG_INFINITY;
-            for r_target in 1..=3usize {
-                let sum: f64 = peak_rs.iter().zip(close_rs_vec.iter())
-                    .map(|(&p, &c)| if p >= r_target as f64 { r_target as f64 } else { c }).sum();
-                if sum > best_sum { best_sum = sum; best_rrr = r_target; }
-            }
-            cfg.tp_percentage = best_rrr as f64 * SL_PERCENTAGE;
-            let (_, mut m, _, _) = run_backtest(bars, &sig, cfg);
-            m.rrr = Some(best_rrr);
-            cfg.tp_percentage = old_tp;
-            cfg.use_tp = old_use;
-            m
+            search_target(bars, &sig, cfg)
         };
         if met.trades < MIN_TRADES { cache.insert(lb, None); return None; }
         if let Some(dd_c) = cfg.dd_constraint() {
@@ -1287,7 +1171,7 @@ fn optimiser(bars: &[Bar], cfg: &mut Config, sig_fn: RawSignalsFn) -> (Option<us
     let coarse_lbs: Vec<usize> = all_lbs.iter().step_by(2).copied().collect();
     let mut coarse_results: Vec<(f64, usize, Metrics)> = Vec::new();
     for &lb in &coarse_lbs {
-        if let Some(r) = evaluate(lb, cfg, &mut eval_cache) { coarse_results.push(r); }
+        if let Some(r) = evaluate(lb, &mut eval_cache) { coarse_results.push(r); }
     }
     if coarse_results.is_empty() {
         println!("No lookback meets drawdown constraint, using raw LB {}", DEFAULT_LB);
@@ -1301,10 +1185,10 @@ fn optimiser(bars: &[Bar], cfg: &mut Config, sig_fn: RawSignalsFn) -> (Option<us
     let idx_in_all = all_lbs.iter().position(|&l| l == best_lb).unwrap();
     let mut candidates: Vec<(f64, usize, Metrics)> = vec![coarse_results[0].clone()];
     if idx_in_all > 0 {
-        if let Some(r) = evaluate(all_lbs[idx_in_all - 1], cfg, &mut eval_cache) { candidates.push(r); }
+        if let Some(r) = evaluate(all_lbs[idx_in_all - 1], &mut eval_cache) { candidates.push(r); }
     }
     if idx_in_all + 1 < all_lbs.len() {
-        if let Some(r) = evaluate(all_lbs[idx_in_all + 1], cfg, &mut eval_cache) { candidates.push(r); }
+        if let Some(r) = evaluate(all_lbs[idx_in_all + 1], &mut eval_cache) { candidates.push(r); }
     }
     candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
 
@@ -1318,7 +1202,7 @@ fn optimiser(bars: &[Bar], cfg: &mut Config, sig_fn: RawSignalsFn) -> (Option<us
             for &delta in &[-1i64, 1i64] {
                 let neigh = (lb_cand as i64 + delta) as usize;
                 if all_lb_set.contains(&neigh) {
-                    if let Some(neigh_res) = evaluate(neigh, cfg, &mut eval_cache) {
+                    if let Some(neigh_res) = evaluate(neigh, &mut eval_cache) {
                         if pf_cand > 1.10 * neigh_res.2.pf { ok = false; break; }
                     }
                 }
@@ -1552,8 +1436,6 @@ pub fn classic_single_run(all_bars: &[Bar], cfg: &mut Config, strategy: &str, si
     let is_start = oos_start - BACKTEST_CANDLES;
     let is_bars = &all_bars[is_start..oos_start];
     let oos_bars = &all_bars[oos_start..n];
-    let _is_close: Vec<f64> = is_bars.iter().map(|b| b.close).collect();
-    let _oos_close: Vec<f64> = oos_bars.iter().map(|b| b.close).collect();
 
     // RAW baseline
     let raw_is = sig_fn(is_bars, DEFAULT_LB);
@@ -1589,8 +1471,7 @@ pub fn classic_single_run(all_bars: &[Bar], cfg: &mut Config, strategy: &str, si
         println!("\nBest {} look-back = {}{}\n", OPT_METRIC, lb, rrr_note);
         prettyprint("IS-opt", &met_is_opt, Some(lb));
 
-        let old_tp = cfg.tp_percentage; let old_use = cfg.use_tp;
-        if let Some(r) = best_rrr { cfg.tp_percentage = r as f64 * SL_PERCENTAGE; cfg.use_tp = true; }
+        let cfg = &cfg.with_rrr(best_rrr);
 
         let raw_is_opt = sig_fn(is_bars, lb);
         let sig_is_opt = parse_signals_for(&raw_is_opt, is_bars, cfg);
@@ -1600,12 +1481,16 @@ pub fn classic_single_run(all_bars: &[Bar], cfg: &mut Config, strategy: &str, si
         let sig_oos_opt = parse_signals_for(&raw_oos_opt, oos_bars, cfg);
         let (tr_oos_opt, mut met_oos_opt, _, _) = run_backtest(oos_bars, &sig_oos_opt, cfg);
         if let Some(r) = best_rrr { met_oos_opt.rrr = Some(r); }
+        if cfg.use_oos2 {
+            let split = oos1_bars(oos_bars, cfg);
+            for (name, half) in ["OOS1", "OOS2"].iter().zip(split_oos(&tr_oos_opt, split)) {
+                prettyprint(&format!("{name}-opt"), &metrics_from_trades(half, cfg), Some(lb));
+            }
+        }
 
         export_trades(&tr_is_opt, is_bars, strategy, &format!("LB{}", lb), "IS-opt", export_path, true);
         prettyprint("OOS-opt", &met_oos_opt, Some(lb));
         export_trades(&tr_oos_opt, oos_bars, strategy, &format!("LB{}", lb), "OOS-opt", export_path, false);
-
-        cfg.tp_percentage = old_tp; cfg.use_tp = old_use;
 
         println!("\n Replication OOS-opt / IS-opt ");
         for mm in &METRICS_LIST {
@@ -1631,7 +1516,9 @@ pub fn classic_single_run(all_bars: &[Bar], cfg: &mut Config, strategy: &str, si
 // ============================================================================
 // 11. WALK-FORWARD
 // ============================================================================
-fn run_wfo_window(is_bars: &[Bar], oos_bars: &[Bar], lb: usize, window_tag: &str,
+/// Run one window. `cfg` already holds the window's target; `rrr` is its
+/// multiple of the stop, for the printed lines.
+fn run_wfo_window(is_bars: &[Bar], oos_bars: &[Bar], lb: usize, rrr: Option<usize>, window_tag: &str,
     cfg: &Config, strategy: &str, sig_fn: RawSignalsFn,
     rb_scenarios: &[(String, RobustnessOpts)], export_is: bool,
 ) -> (Vec<f64>, Vec<f64>) {
@@ -1639,11 +1526,13 @@ fn run_wfo_window(is_bars: &[Bar], oos_bars: &[Bar], lb: usize, window_tag: &str
 
     let raw_is = sig_fn(is_bars, lb);
     let sig_is = parse_signals_for(&raw_is, is_bars, cfg);
-    let (tr_is, met_is, eq_is, _) = run_backtest(is_bars, &sig_is, cfg);
+    let (tr_is, mut met_is, eq_is, _) = run_backtest(is_bars, &sig_is, cfg);
+    met_is.rrr = rrr;
 
     let raw_oos = sig_fn(oos_bars, lb);
     let sig_oos = parse_signals_for(&raw_oos, oos_bars, cfg);
-    let (tr_oos, met_oos, _, rets_oos) = run_backtest(oos_bars, &sig_oos, cfg);
+    let (tr_oos, mut met_oos, _, rets_oos) = run_backtest(oos_bars, &sig_oos, cfg);
+    met_oos.rrr = rrr;
 
     prettyprint(&format!("{} IS", window_tag), &met_is, Some(lb));
     prettyprint(&format!("{} OOS", window_tag), &met_oos, Some(lb));
@@ -1681,12 +1570,14 @@ fn run_wfo_window(is_bars: &[Bar], oos_bars: &[Bar], lb: usize, window_tag: &str
         let raw_is_rb = sig_fn(is_work, lb_rb);
         let mut sig_is_rb = parse_signals_for(&raw_is_rb, is_work, &cfg_rb);
         if opts.drift_on { sig_is_rb = drift_entries(&sig_is_rb); }
-        let (_, met_is_rb, _, _) = run_backtest(is_work, &sig_is_rb, &cfg_rb);
+        let (_, mut met_is_rb, _, _) = run_backtest(is_work, &sig_is_rb, &cfg_rb);
 
         let raw_oos_rb = sig_fn(oos_work, lb_rb);
         let mut sig_oos_rb = parse_signals_for(&raw_oos_rb, oos_work, &cfg_rb);
         if opts.drift_on { sig_oos_rb = drift_entries(&sig_oos_rb); }
-        let (_, met_oos_rb, _, _) = run_backtest(oos_work, &sig_oos_rb, &cfg_rb);
+        let (_, mut met_oos_rb, _, _) = run_backtest(oos_work, &sig_oos_rb, &cfg_rb);
+        met_is_rb.rrr = rrr;
+        met_oos_rb.rrr = rrr;
 
         prettyprint(&format!("{} IS+{}", window_tag, label), &met_is_rb, Some(lb_rb));
         prettyprint(&format!("{} OOS+{}", window_tag, label), &met_oos_rb, Some(lb_rb));
@@ -1695,53 +1586,69 @@ fn run_wfo_window(is_bars: &[Bar], oos_bars: &[Bar], lb: usize, window_tag: &str
     (rets_oos, eq_is)
 }
 
-fn walk_forward(all_bars: &[Bar], eq_is_baseline: &[f64], cfg: &mut Config, strategy: &str, sig_fn: RawSignalsFn) {
-    let scenarios = robustness_scenarios();
-    let items: Vec<_> = scenarios.iter().take(MAX_ROBUSTNESS_SCENARIOS).collect();
-    let mut rb_scenarios_parsed: Vec<(String, RobustnessOpts)> = Vec::new();
-    for (_name, flags) in &items {
-        let opts = opts_from_flags(flags);
-        if opts.fee_mult != 1.0 || opts.slip_mult != 1.0 || opts.drift_on || opts.var_on {
-            rb_scenarios_parsed.push((label_from_flags(flags), opts));
-        }
+fn validate_wfo_window(n: usize, cfg: &Config) {
+    if cfg.wfo_window_mode == WfoWindowMode::Expanding
+        && (BACKTEST_CANDLES == 0
+            || cfg.oos_candles == 0
+            || n < cfg.oos_candles.saturating_add(BACKTEST_CANDLES))
+    {
+        panic!(
+            "expanding WFO requires data length >= oos_candles + BACKTEST_CANDLES with both windows positive; reduce oos_candles or the initial BACKTEST_CANDLES"
+        );
     }
+}
+
+fn wfo_is_raw_start(cur_start: i64, first_is_start: i64, cfg: &Config) -> i64 {
+    match cfg.wfo_window_mode {
+        WfoWindowMode::Rolling => cur_start - BACKTEST_CANDLES as i64,
+        WfoWindowMode::Expanding => first_is_start,
+    }
+}
+
+/// End of a window that lasts WFO_TRIGGER_VAL trades: the bar after the last
+/// of them closes, or the end of the data if fewer remain.
+fn trade_window_end(cur_start: usize, trades: &[Trade], n: usize) -> usize {
+    trades.get(WFO_TRIGGER_VAL - 1).map_or(n, |t| (cur_start + t.exit_idx as usize + 1).min(n))
+}
+
+/// Exclusive end of the test window that starts at `cur_start`.
+fn wfo_window_end(all_bars: &[Bar], cur_start: usize, lb: usize, cfg: &Config, sig_fn: RawSignalsFn) -> usize {
+    let n = all_bars.len();
+    if WFO_TRIGGER_MODE == "candles" { return (cur_start + WFO_TRIGGER_VAL).min(n); }
+    let rest = &all_bars[cur_start..];
+    let (trades, _, _, _) = run_backtest(rest, &parse_signals_for(&sig_fn(rest, lb), rest, cfg), cfg);
+    trade_window_end(cur_start, &trades, n)
+}
+
+/// The stress tests of a walk-forward window, with their labels.
+fn window_scenarios() -> Vec<(String, RobustnessOpts)> {
+    robustness_scenarios().iter().take(MAX_ROBUSTNESS_SCENARIOS)
+        .map(|(_, flags)| (label_from_flags(flags), opts_from_flags(flags)))
+        .filter(|(_, o)| o.fee_mult != 1.0 || o.slip_mult != 1.0 || o.drift_on || o.var_on || o.news_on)
+        .collect()
+}
+
+fn walk_forward(all_bars: &[Bar], eq_is_baseline: &[f64], cfg: &mut Config, strategy: &str, sig_fn: RawSignalsFn) {
+    let rb_scenarios_parsed = window_scenarios();
 
     let n = all_bars.len();
     let ni = n as i64;
     let start_total = test_start(n, cfg) as i64;
+    validate_wfo_window(n, cfg);
+    let first_is_start = start_total - BACKTEST_CANDLES as i64;
     let mut cur_start: i64 = start_total;
     let mut window_no = 1usize;
     let mut all_oos_rets: Vec<f64> = Vec::new();
     let mut eq_is_first: Option<Vec<f64>> = None;
 
     while cur_start < ni {
-        let cur_end: i64 = if WFO_TRIGGER_MODE == "candles" {
-            (cur_start + WFO_TRIGGER_VAL as i64).min(ni)
-        } else {
-            let cs_idx = cur_start as usize;
-            let is_win_start = cs_idx.saturating_sub(BACKTEST_CANDLES);
-            let is_bars_roll = &all_bars[is_win_start..cs_idx];
-            let (lb_roll, _) = optimiser(is_bars_roll, cfg, sig_fn);
-            if lb_roll.is_none() { break; }
-            let lb = lb_roll.unwrap();
-            let oos_remaining = &all_bars[cs_idx..n];
-            let raw_tmp = sig_fn(oos_remaining, lb);
-            let sig_tmp = parse_signals_for(&raw_tmp, oos_remaining, cfg);
-            let (tr_tmp, _, _, _) = run_backtest(oos_remaining, &sig_tmp, cfg);
-            if tr_tmp.is_empty() { ni }
-            else { (cur_start + tr_tmp[WFO_TRIGGER_VAL.min(tr_tmp.len()) - 1].exit_idx as i64 + 1).min(ni) }
-        };
-
-        // Python: is_win_start = cur_start - BACKTEST_CANDLES
-        // Python: is_df_roll = df.iloc[is_win_start:cur_start]
-        // Python: dfo = df.iloc[cur_start:cur_end]
-        let is_raw_start = cur_start - BACKTEST_CANDLES as i64;
-        let (is_s, is_e) = (is_raw_start as usize, cur_start as usize);
-        let (oos_s, oos_e) = (cur_start as usize, cur_end as usize);
+        let is_s = wfo_is_raw_start(cur_start, first_is_start, cfg) as usize;
+        let is_e = cur_start as usize;
         let is_bars_roll = &all_bars[is_s..is_e];
-        let (lb_roll, _) = optimiser(is_bars_roll, cfg, sig_fn);
-        if lb_roll.is_none() { break; }
-        let lb = lb_roll.unwrap();
+        let (Some(lb), met) = optimiser(is_bars_roll, cfg, sig_fn) else { break };
+        // The target found in training applies to every run of the window.
+        let cfg_w = cfg.with_rrr(met.rrr);
+        let (oos_s, oos_e) = (is_e, wfo_window_end(all_bars, is_e, lb, &cfg_w, sig_fn));
         // emit the per-window IS objective surface (opt-in, default off).
         if cfg.emit_opt_surface {
             let header = !crate::opt_surface::surface_path(cfg).exists();
@@ -1751,12 +1658,12 @@ fn walk_forward(all_bars: &[Bar], eq_is_baseline: &[f64], cfg: &mut Config, stra
         let oos_slice = &all_bars[oos_s..oos_e];
 
         let (rets_oos, eq_is_window) = run_wfo_window(
-            is_bars_roll, oos_slice, lb, &format!("W{:02}", window_no),
-            cfg, strategy, sig_fn, &rb_scenarios_parsed, window_no == 1);
+            is_bars_roll, oos_slice, lb, met.rrr, &format!("W{:02}", window_no),
+            &cfg_w, strategy, sig_fn, &rb_scenarios_parsed, window_no == 1);
 
         if eq_is_first.is_none() { eq_is_first = Some(eq_is_window); }
         all_oos_rets.extend_from_slice(&rets_oos);
-        cur_start = cur_end;
+        cur_start = oos_e as i64;
         window_no += 1;
     }
 
@@ -1777,7 +1684,7 @@ fn walk_forward(all_bars: &[Bar], eq_is_baseline: &[f64], cfg: &mut Config, stra
 // so this is harvest-equivalent. No existing caller of `walk_forward` changes.
 // ============================================================================
 
-/// Out-of-sample harvest of one rolling walk-forward run (benchmark path).
+/// Out-of-sample harvest of one walk-forward run (benchmark path).
 /// `all_oos_rets` = concatenated OOS per-trade stream; `eq_wfo_oos_fraction` =
 /// OOS-only equity fraction (1.0 crypto / 0.0 forex, NOT seed-prefixed, so MDD
 /// agrees with the Python runner); `agg` = aggregated Metrics; `per_window_oos`
@@ -1787,6 +1694,14 @@ pub struct WfoOut {
     pub eq_wfo_oos_fraction: Vec<f64>,
     pub agg: Metrics,
     pub per_window_oos: Vec<Metrics>,
+    /// Half-open `(start, end)` bar indices for each IS window.
+    pub per_window_is_ranges: Vec<(usize, usize)>,
+    /// Half-open `(start, end)` bar indices for each OOS window.
+    pub per_window_oos_ranges: Vec<(usize, usize)>,
+    /// Lookback selected independently on each IS window.
+    pub per_window_lbs: Vec<usize>,
+    /// Target multiple selected independently on each IS window.
+    pub per_window_rrrs: Vec<Option<usize>>,
 }
 
 /// Like `walk_forward` but RETURNS the OOS harvest (no summary print) and runs
@@ -1802,42 +1717,35 @@ pub fn walk_forward_collect(
     let n = all_bars.len();
     let ni = n as i64;
     let start_total = test_start(n, cfg) as i64;
+    validate_wfo_window(n, cfg);
+    let first_is_start = start_total - BACKTEST_CANDLES as i64;
     let mut cur_start: i64 = start_total;
     let mut window_no = 1usize;
     let mut all_oos_rets: Vec<f64> = Vec::new();
     let mut per_window_oos: Vec<Metrics> = Vec::new();
+    let mut per_window_is_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut per_window_oos_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut per_window_lbs: Vec<usize> = Vec::new();
+    let mut per_window_rrrs: Vec<Option<usize>> = Vec::new();
     let base0 = if cfg.use_forex { 0.0 } else { 1.0 };
 
     while cur_start < ni {
-        let cur_end: i64 = if WFO_TRIGGER_MODE == "candles" {
-            (cur_start + WFO_TRIGGER_VAL as i64).min(ni)
-        } else {
-            let cs_idx = cur_start as usize;
-            let is_win_start = cs_idx.saturating_sub(BACKTEST_CANDLES);
-            let is_bars_roll = &all_bars[is_win_start..cs_idx];
-            let (lb_roll, _) = optimiser(is_bars_roll, cfg, sig_fn);
-            if lb_roll.is_none() { break; }
-            let lb = lb_roll.unwrap();
-            let oos_remaining = &all_bars[cs_idx..n];
-            let raw_tmp = sig_fn(oos_remaining, lb);
-            let sig_tmp = parse_signals_for(&raw_tmp, oos_remaining, cfg);
-            let (tr_tmp, _, _, _) = run_backtest(oos_remaining, &sig_tmp, cfg);
-            if tr_tmp.is_empty() { ni }
-            else { (cur_start + tr_tmp[WFO_TRIGGER_VAL.min(tr_tmp.len()) - 1].exit_idx as i64 + 1).min(ni) }
-        };
-
-        let is_raw_start = cur_start - BACKTEST_CANDLES as i64;
-        let (is_s, is_e) = (is_raw_start as usize, cur_start as usize);
-        let (oos_s, oos_e) = (cur_start as usize, cur_end as usize);
+        let is_s = wfo_is_raw_start(cur_start, first_is_start, cfg) as usize;
+        let is_e = cur_start as usize;
         let is_bars_roll = &all_bars[is_s..is_e];
-        let (lb_roll, _) = optimiser(is_bars_roll, cfg, sig_fn);
-        if lb_roll.is_none() { break; }
-        let lb = lb_roll.unwrap();
+        let (Some(lb), met) = optimiser(is_bars_roll, cfg, sig_fn) else { break };
+        // The target found in training applies to every run of the window.
+        let cfg_w = cfg.with_rrr(met.rrr);
+        let (oos_s, oos_e) = (is_e, wfo_window_end(all_bars, is_e, lb, &cfg_w, sig_fn));
+        per_window_lbs.push(lb);
+        per_window_rrrs.push(met.rrr);
         let oos_slice = &all_bars[oos_s..oos_e];
+        per_window_is_ranges.push((is_s, is_e));
+        per_window_oos_ranges.push((oos_s, oos_e));
 
         let (rets_oos, _eq_is_window) = run_wfo_window(
-            is_bars_roll, oos_slice, lb, &format!("W{:02}", window_no),
-            cfg, strategy, sig_fn, &rb_scenarios_parsed, window_no == 1);
+            is_bars_roll, oos_slice, lb, met.rrr, &format!("W{:02}", window_no),
+            &cfg_w, strategy, sig_fn, &rb_scenarios_parsed, window_no == 1);
 
         let mut eq_w = vec![base0];
         let mut acc_w = base0;
@@ -1845,7 +1753,7 @@ pub fn walk_forward_collect(
         per_window_oos.push(compute_metrics_for(&rets_oos, &eq_w, cfg.use_forex));
 
         all_oos_rets.extend_from_slice(&rets_oos);
-        cur_start = cur_end;
+        cur_start = oos_e as i64;
         window_no += 1;
     }
 
@@ -1854,7 +1762,16 @@ pub fn walk_forward_collect(
     for r in &all_oos_rets { acc += r; eq.push(acc); }
     let agg = compute_metrics_for(&all_oos_rets, &eq, cfg.use_forex);
 
-    WfoOut { all_oos_rets, eq_wfo_oos_fraction: eq, agg, per_window_oos }
+    WfoOut {
+        all_oos_rets,
+        eq_wfo_oos_fraction: eq,
+        agg,
+        per_window_oos,
+        per_window_is_ranges,
+        per_window_oos_ranges,
+        per_window_lbs,
+        per_window_rrrs,
+    }
 }
 
 /// The engine's built-in default raw-signal function (EMA(FAST_EMA_SPAN) x
@@ -1880,6 +1797,27 @@ pub fn default_ema_signal(bars: &[Bar], lb: usize) -> Vec<i8> {
 // ============================================================================
 // ROBUSTNESS TESTS
 // ============================================================================
+/// Bars of OOS1: half of the test period, or all of it without `use_oos2`.
+fn oos1_bars(oos: &[Bar], cfg: &Config) -> usize {
+    if cfg.use_oos2 { oos.len() / 2 } else { oos.len() }
+}
+
+/// Trades that closed in OOS1 and in OOS2 (trades are in exit order).
+fn split_oos(trades: &[Trade], split: usize) -> [&[Trade]; 2] {
+    let (a, b) = trades.split_at(trades.partition_point(|t| (t.exit_idx as usize) < split));
+    [a, b]
+}
+
+/// Metrics of a subset of trades on its own equity curve.
+fn metrics_from_trades(trades: &[Trade], cfg: &Config) -> Metrics {
+    let (start, size) = if cfg.use_forex { (0.0, 1.0) } else { (1.0, cfg.account_size) };
+    let rets: Vec<f64> = trades.iter().map(|t| t.pnl / size).collect();
+    let mut eq = vec![start];
+    for r in &rets { eq.push(eq.last().unwrap() + r); }
+    compute_metrics_for(&rets, &eq, cfg.use_forex)
+}
+
+/// Stress tests on the training period and on OOS1.
 fn run_robustness_tests(all_bars: &[Bar], best_lb: Option<usize>, best_rrr: Option<usize>, cfg: &Config, sig_fn: RawSignalsFn) {
     let scenarios = robustness_scenarios();
     for (name, flags) in scenarios.iter().take(MAX_ROBUSTNESS_SCENARIOS) {
@@ -1887,7 +1825,7 @@ fn run_robustness_tests(all_bars: &[Bar], best_lb: Option<usize>, best_rrr: Opti
         if opts.fee_mult == 1.0 && opts.slip_mult == 1.0 && !opts.drift_on && !opts.var_on && !opts.news_on { continue; }
         let label = label_from_flags(flags);
         println!("\n Robustness Test: {} ({}) ", label, name);
-        let mut cfg_rb = cfg.clone();
+        let mut cfg_rb = cfg.with_rrr(best_rrr);
         cfg_rb.fee_pct *= opts.fee_mult;
         cfg_rb.slippage_pct *= opts.slip_mult;
         let lb = best_lb.unwrap_or(DEFAULT_LB);
@@ -1895,13 +1833,13 @@ fn run_robustness_tests(all_bars: &[Bar], best_lb: Option<usize>, best_rrr: Opti
             let offset: i32 = { let mut r = StdRng::seed_from_u64(IND_VARIANCE_SEED); if r.random::<bool>() { 1 } else { -1 } };
             (lb as i32 + offset).max(1) as usize
         } else { lb };
-        if let Some(r) = best_rrr { cfg_rb.tp_percentage = r as f64 * SL_PERCENTAGE; cfg_rb.use_tp = true; }
 
         let n = all_bars.len();
         let oos_start = test_start(n, cfg);
         let is_start = oos_start - BACKTEST_CANDLES;
         let is_bars_view = &all_bars[is_start..oos_start];
         let oos_bars_view = &all_bars[oos_start..n];
+        let oos_bars_view = &oos_bars_view[..oos1_bars(oos_bars_view, cfg)];
 
         let is_owned: Vec<Bar>;
         let oos_owned: Vec<Bar>;
@@ -1970,6 +1908,7 @@ pub fn run(bars: &[Bar], strategy: &str, sig_fn: RawSignalsFn) {
 /// forex / session / oos2 modes from a single binary without forking
 /// `main.rs`. Mirrors `run_with_regime_cfg` but skips regime segmentation.
 pub fn run_cfg(bars: &[Bar], strategy: &str, sig_fn: RawSignalsFn, mut cfg: Config) {
+    validate_wfo_window(bars.len(), &cfg);
     let _ledger = LedgerGuard::acquire(&cfg.export_path);
     let total_start = Instant::now();
     let bars = age_dataset(bars.to_vec(), AGE_DATASET);
@@ -2073,138 +2012,100 @@ impl RegimeConfig {
     }
 }
 
-/// Build raw +1/-1 signals where the slow EMA span rotates per bar based on
-/// the regime label. Mirrors Python's `create_regime_signals`.
-fn create_regime_signals_internal(
-    close: &[f64], ema20: &[f64],
-    best_lbs: &[Option<usize>], regimes: &[u8],
+/// Raw signals where each bar takes the strategy's signal at the lookback
+/// chosen for that bar's regime. A regime without a lookback holds 0.
+/// Mirrors Python's `create_regime_signals`.
+fn create_regime_signals(
+    bars: &[Bar], best_lbs: &[Option<usize>], regimes: &[u8], sig_fn: RawSignalsFn,
 ) -> Vec<i8> {
-    let n = close.len();
-    let mut raw = vec![0i8; n];
-    let unique: HashSet<usize> = best_lbs.iter().filter_map(|x| *x).collect();
-    let lb_emas: HashMap<usize, Vec<f64>> = unique.iter()
-        .map(|&lb| (lb, compute_ema(close, lb))).collect();
-    for i in 1..n {
-        let r = regimes[i] as usize;
-        if r >= best_lbs.len() { continue; }
-        let lb = match best_lbs[r] { Some(l) => l, None => continue };
-        let slow = match lb_emas.get(&lb) { Some(v) => v, None => continue };
-        if ema20[i-1].is_nan() || slow[i-1].is_nan() { continue; }
-        raw[i] = if ema20[i-1] > slow[i-1] { 1 } else { -1 };
-    }
-    raw
+    pick_by_regime(&raw_by_lookback(bars, best_lbs.iter().flatten().copied(), sig_fn), best_lbs, regimes)
 }
 
-/// Per-regime LB optimiser. For each regime in turn, sweeps coarse LBs while
-/// holding other regimes at their current best (or DEFAULT_LB initially), then
-/// fine-tunes the winner by ±1. Mirrors Python's `optimize_regimes_sequential`.
-/// Returns `(best_lbs, best_rrrs)` indexed by regime u8.
-///
-/// When `OPTIMIZE_RRR` is true each LB candidate is scored at its
-/// regime-best RRR (probe TP=5×SL → restrict to in-regime trades →
-/// pick RRR ∈ {1..5} maximising sum-of-R), exactly mirroring Python's
-/// `optimize_regimes_sequential::_evaluate` (peak cap 5.0, range 1..=5,
-/// in-regime trade filter on the entry index). Note: the regime-path
-/// caps/ranges differ from the classic optimiser (3.0 / 1..=3), that's
-/// the Python reference's own choice, faithfully preserved here.
+fn raw_by_lookback(bars: &[Bar], lbs: impl Iterator<Item = usize>, sig_fn: RawSignalsFn) -> HashMap<usize, Vec<i8>> {
+    let mut out = HashMap::new();
+    for lb in lbs { out.entry(lb).or_insert_with(|| sig_fn(bars, lb)); }
+    out
+}
+
+fn pick_by_regime(raw_by_lb: &HashMap<usize, Vec<i8>>, best_lbs: &[Option<usize>], regimes: &[u8]) -> Vec<i8> {
+    let raw: Vec<Option<&Vec<i8>>> = best_lbs.iter().map(|lb| lb.map(|lb| &raw_by_lb[&lb])).collect();
+    regimes.iter().enumerate()
+        .map(|(i, &r)| raw.get(r as usize).copied().flatten().map_or(0, |s| s[i]))
+        .collect()
+}
+
+/// Backtest with the target multiple chosen for the regime of each entry bar.
+/// A regime without a multiple keeps `tp_percentage`.
+fn run_regime_backtest(
+    bars: &[Bar], sig: &[i8], regimes: &[u8], best_rrrs: &[Option<usize>], cfg: &Config,
+) -> (Vec<Trade>, Metrics, Vec<f64>, Vec<f64>) {
+    if best_rrrs.iter().all(Option::is_none) { return run_backtest(bars, sig, cfg); }
+    let targets: Vec<f64> = regimes.iter()
+        .map(|&r| best_rrrs.get(r as usize).copied().flatten()
+            .map_or(cfg.tp_percentage, |rrr| rrr as f64 * cfg.stop()))
+        .collect();
+    let mut cfg = cfg.clone();
+    cfg.use_tp = true;
+    backtest_core(bars, sig, &cfg, Some(&targets))
+}
+
+/// Targets tried for each regime, as multiples of the stop.
+const REGIME_RRR_MULTIPLES: std::ops::RangeInclusive<usize> = 1..=5;
+
+/// Lookbacks of the regime search. The default strategy crosses
+/// EMA(FAST_EMA_SPAN), so that span has no signal; Python skips it too.
+fn regime_lookbacks() -> Vec<usize> {
+    lookback_range().into_iter().filter(|&lb| lb != FAST_EMA_SPAN).collect()
+}
+
+/// Backtest regime `r` at the lookback already in `lbs[r]`, once per target
+/// multiple, with the other regimes at their current choices. Returns the
+/// multiple with the highest net result; the smallest wins a tie.
+fn search_regime_target(
+    bars: &[Bar], regimes: &[u8], raw_by_lb: &HashMap<usize, Vec<i8>>,
+    lbs: &[Option<usize>], rrrs: &[Option<usize>], r: usize, cfg: &Config,
+) -> Metrics {
+    let sig = parse_signals_for(&pick_by_regime(raw_by_lb, lbs, regimes), bars, cfg);
+    if !OPTIMIZE_RRR { return run_regime_backtest(bars, &sig, regimes, rrrs, cfg).1; }
+    let mut rrrs = rrrs.to_vec();
+    let mut best: Option<Metrics> = None;
+    for rrr in REGIME_RRR_MULTIPLES {
+        rrrs[r] = Some(rrr);
+        let mut met = run_regime_backtest(bars, &sig, regimes, &rrrs, cfg).1;
+        met.rrr = Some(rrr);
+        if best.as_ref().is_none_or(|b| met.roi > b.roi) { best = Some(met); }
+    }
+    best.unwrap()
+}
+
+/// Per-regime search. For each regime in turn, sweeps coarse lookbacks while
+/// the other regimes hold their current choice (DEFAULT_LB at first), then
+/// tries the winner's two neighbours. Every lookback is scored at its best
+/// target. Mirrors Python's `optimize_regimes_sequential`.
+/// Returns `(best_lbs, best_rrrs)` indexed by regime.
 fn optimize_regimes_sequential_rs(
-    bars: &[Bar], regimes: &[u8], n_regimes: usize, cfg: &Config,
+    bars: &[Bar], regimes: &[u8], n_regimes: usize, cfg: &Config, sig_fn: RawSignalsFn,
 ) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
     let mut best_lbs: Vec<Option<usize>> = vec![Some(DEFAULT_LB); n_regimes];
     let mut best_rrrs: Vec<Option<usize>> = vec![None; n_regimes];
-    // Mirrors Python's regime-path candidate list: range(*LOOKBACK_RANGE)
-    // *minus FAST_EMA_SPAN*. The classic optimiser does not apply this
-    // exclusion; it lives only in `optimize_regimes_sequential`.
-    let all_lbs: Vec<usize> = lookback_range().into_iter()
-        .filter(|&lb| lb != FAST_EMA_SPAN).collect();
+    let all_lbs = regime_lookbacks();
     if all_lbs.is_empty() { return (vec![None; n_regimes], vec![None; n_regimes]); }
     let coarse_lbs: Vec<usize> = all_lbs.iter().step_by(2).copied().collect();
-
-    let close: Vec<f64> = bars.iter().map(|b| b.close).collect();
-    let ema20 = compute_ema(&close, 20);
+    let raw_by_lb = raw_by_lookback(bars, all_lbs.iter().copied().chain([DEFAULT_LB]), sig_fn);
 
     // Returns (score, rrr_used, met).
-    let evaluate = |best_lbs: &[Option<usize>], r: usize, lb: usize, cfg: &Config|
+    let evaluate = |best_lbs: &[Option<usize>], best_rrrs: &[Option<usize>], r: usize, lb: usize|
         -> Option<(f64, Option<usize>, Metrics)>
     {
         let mut cand = best_lbs.to_vec(); cand[r] = Some(lb);
-        let raw = create_regime_signals_internal(&close, &ema20, &cand, regimes);
-        let sig = parse_signals_for(&raw, bars, cfg);
-
-        let (met, rrr_used);
-        if !OPTIMIZE_RRR {
-            let (_, m, _, _) = run_backtest(bars, &sig, cfg);
-            met = m;
-            rrr_used = None;
-        } else {
-            // Probe at TP = 5×SL, restrict R-collection to in-regime trades,
-            // pick best RRR ∈ {1..5}, rerun backtest with that RRR.
-            let mut cfg_probe = cfg.clone();
-            cfg_probe.tp_percentage = 5.0 * SL_PERCENTAGE;
-            cfg_probe.use_tp = true;
-            let (probe_trades, _, _, _) = run_backtest(bars, &sig, &cfg_probe);
-
-            let mut peak_rs: Vec<f64> = Vec::new();
-            let mut close_rs_vec: Vec<f64> = Vec::new();
-            // Forex pip-scaling for the SL_PERCENTAGE constant, Python's
-            // module-level scaling pre-multiplies it by PIP_SIZE in forex mode.
-            let sl_for_risk = if cfg.use_forex { SL_PERCENTAGE * cfg.pip_size } else { SL_PERCENTAGE };
-            for t in &probe_trades {
-                let e = t.entry_idx as usize;
-                let x = t.exit_idx as usize;
-                if e >= close.len() || x >= close.len() { continue; }
-                if (regimes[e] as usize) != r { continue; }     // in-regime only
-                // Python's regime optimiser uses the trade's slippage-adjusted
-                // entry / exit prices (`entry`, `exit_p` from the tuple), not
-                // raw close[idx]. Classic optimiser uses close[idx] in both
-                // engines, that's a separate code path.
-                let ep = t.entry_price;
-                let xp = t.exit_price;
-                let risk = ep * sl_for_risk / 100.0;
-                if risk == 0.0 { continue; }
-                let is_long = if cfg.legacy_side_bug { false } else { t.side == 1 };
-                let (peak_r, close_r) = if is_long {
-                    let peak = bars[e..=x].iter().map(|b| b.high).fold(f64::NEG_INFINITY, f64::max);
-                    (((peak - ep) / risk).min(5.0), (xp - ep) / risk)
-                } else {
-                    let trough = bars[e..=x].iter().map(|b| b.low).fold(f64::INFINITY, f64::min);
-                    (((ep - trough) / risk).min(5.0), (ep - xp) / risk)
-                };
-                peak_rs.push(peak_r);
-                close_rs_vec.push(close_r);
-            }
-
-            let chosen_rrr = if peak_rs.is_empty() {
-                None
-            } else {
-                let mut best_r = 1usize;
-                let mut best_sum = f64::NEG_INFINITY;
-                for r_target in 1..=5usize {
-                    let sum: f64 = peak_rs.iter().zip(close_rs_vec.iter())
-                        .map(|(&p, &c)| if p >= r_target as f64 { r_target as f64 } else { c })
-                        .sum();
-                    if sum > best_sum { best_sum = sum; best_r = r_target; }
-                }
-                Some(best_r)
-            };
-
-            let mut cfg_run = cfg.clone();
-            if let Some(rv) = chosen_rrr {
-                cfg_run.tp_percentage = rv as f64 * SL_PERCENTAGE;
-                cfg_run.use_tp = true;
-            }
-            let (_, mut m, _, _) = run_backtest(bars, &sig, &cfg_run);
-            if let Some(rv) = chosen_rrr { m.rrr = Some(rv); }
-            met = m;
-            rrr_used = chosen_rrr;
-        }
+        let met = search_regime_target(bars, regimes, &raw_by_lb, &cand, best_rrrs, r, cfg);
 
         if met.trades < MIN_TRADES { return None; }
         if let Some(dd_c) = cfg.dd_constraint() {
             if met.max_drawdown > dd_c { return None; }
         }
         let val = if OPT_METRIC == "MaxDrawdown" { -met.get(OPT_METRIC) } else { met.get(OPT_METRIC) };
-        Some((val, rrr_used, met))
+        Some((val, met.rrr, met))
     };
 
     for r in 0..n_regimes {
@@ -2212,7 +2113,7 @@ fn optimize_regimes_sequential_rs(
 
         let mut coarse: Vec<(f64, usize, Option<usize>)> = Vec::new();
         for &lb in &coarse_lbs {
-            if let Some((v, rr, _)) = evaluate(&best_lbs, r, lb, cfg) {
+            if let Some((v, rr, _)) = evaluate(&best_lbs, &best_rrrs, r, lb) {
                 coarse.push((v, lb, rr));
             }
         }
@@ -2226,7 +2127,7 @@ fn optimize_regimes_sequential_rs(
                 let n_idx = idx as i64 + delta;
                 if n_idx >= 0 && (n_idx as usize) < all_lbs.len() {
                     let lb = all_lbs[n_idx as usize];
-                    if let Some((v, rr, _)) = evaluate(&best_lbs, r, lb, cfg) {
+                    if let Some((v, rr, _)) = evaluate(&best_lbs, &best_rrrs, r, lb) {
                         cands.push((v, lb, rr));
                     }
                 }
@@ -2267,17 +2168,9 @@ fn prettyprint_str(tag: &str, m: &Metrics, lb_tag: &str) {
 /// independent of regime flips.
 fn walk_forward_regime(
     all_bars: &[Bar], cfg: &mut Config,
-    regime_cfg: &RegimeConfig, eq_is_baseline: &[f64],
+    regime_cfg: &RegimeConfig, eq_is_baseline: &[f64], sig_fn: RawSignalsFn,
 ) {
-    let scenarios = robustness_scenarios();
-    let items: Vec<_> = scenarios.iter().take(MAX_ROBUSTNESS_SCENARIOS).collect();
-    let mut rb_scenarios_parsed: Vec<(String, RobustnessOpts)> = Vec::new();
-    for (_name, flags) in &items {
-        let opts = opts_from_flags(flags);
-        if opts.fee_mult != 1.0 || opts.slip_mult != 1.0 || opts.drift_on || opts.var_on || opts.news_on {
-            rb_scenarios_parsed.push((label_from_flags(flags), opts));
-        }
-    }
+    let rb_scenarios_parsed = window_scenarios();
 
     let regimes_full = (regime_cfg.detector)(all_bars);
     assert_eq!(regimes_full.len(), all_bars.len(),
@@ -2287,55 +2180,65 @@ fn walk_forward_regime(
     let n = all_bars.len();
     let ni = n as i64;
     let start_total = test_start(n, cfg) as i64;
+    validate_wfo_window(n, cfg);
+    let first_is_start = start_total - BACKTEST_CANDLES as i64;
     let mut cur_start: i64 = start_total;
     let mut window_no = 1usize;
     let mut all_oos_rets: Vec<f64> = Vec::new();
     let mut eq_is_first: Option<Vec<f64>> = None;
 
     while cur_start < ni {
-        let cur_end: i64 = (cur_start + WFO_TRIGGER_VAL as i64).min(ni);
-        let is_raw_start = cur_start - BACKTEST_CANDLES as i64;
+        let is_raw_start = wfo_is_raw_start(cur_start, first_is_start, cfg);
         let (is_s, is_e) = (is_raw_start as usize, cur_start as usize);
-        let (oos_s, oos_e) = (cur_start as usize, cur_end as usize);
-        if is_e <= is_s || oos_e <= oos_s { break; }
-
-        let is_bars   = &all_bars[is_s..is_e];
-        let oos_bars  = &all_bars[oos_s..oos_e];
-        let regimes_is  = &regimes_full[is_s..is_e];
-        let regimes_oos = &regimes_full[oos_s..oos_e];
+        let is_bars = &all_bars[is_s..is_e];
+        let regimes_is = &regimes_full[is_s..is_e];
 
         // Mirrors Python: optimize_regimes_sequential() re-detects regimes
         // *locally* on the IS slice (because EMA_200 with adjust=False on a
         // slice differs from EMA_200 on the full series). The actual IS/OOS
         // run still uses the globally-detected regimes sliced.
         let regimes_is_local = (regime_cfg.detector)(is_bars);
-        let (best_lbs, _best_rrrs) = optimize_regimes_sequential_rs(
-            is_bars, &regimes_is_local, n_regimes, cfg);
+        let (best_lbs, best_rrrs) = optimize_regimes_sequential_rs(
+            is_bars, &regimes_is_local, n_regimes, cfg, sig_fn);
         if best_lbs.iter().all(|x| x.is_none()) { break; }
+
+        let oos_s = is_e;
+        let oos_e = if WFO_TRIGGER_MODE == "candles" { (oos_s + WFO_TRIGGER_VAL).min(n) } else {
+            let (rest, regimes) = (&all_bars[oos_s..], &regimes_full[oos_s..]);
+            let raw = create_regime_signals(rest, &best_lbs, regimes, sig_fn);
+            let sig = parse_signals_for(&raw, rest, cfg);
+            trade_window_end(oos_s, &run_regime_backtest(rest, &sig, regimes, &best_rrrs, cfg).0, n)
+        };
+        let oos_bars = &all_bars[oos_s..oos_e];
+        let regimes_oos = &regimes_full[oos_s..oos_e];
         let lb_tag = fmt_lb_tag(&best_lbs, &regime_cfg.labels);
 
-        // emit the regime IS surface over the labels the engine TRADES
-        // (regimes_is), holding non-swept regimes at the FINAL optimised best_lbs.
+        // emit the regime IS surface over the labels of the search, holding
+        // the other regimes at their final choices.
         if cfg.emit_opt_surface {
             let header = !crate::opt_surface::surface_path(cfg).exists();
             crate::opt_surface::emit_surface_regime(
-                is_bars, regimes_is, &best_lbs, &regime_cfg.labels,
-                &format!("{:02}", window_no), cfg, header);
+                is_bars, &regimes_is_local, &best_lbs, &best_rrrs, &regime_cfg.labels,
+                &format!("{:02}", window_no), cfg, sig_fn, header);
         }
 
         // IS run (for equity seed and reporting)
-        let is_close: Vec<f64> = is_bars.iter().map(|b| b.close).collect();
-        let is_ema20 = compute_ema(&is_close, 20);
-        let raw_is = create_regime_signals_internal(&is_close, &is_ema20, &best_lbs, regimes_is);
+        let raw_is = create_regime_signals(is_bars, &best_lbs, regimes_is, sig_fn);
         let sig_is = parse_signals_for(&raw_is, is_bars, cfg);
-        let (_, met_is, eq_is, _) = run_backtest(is_bars, &sig_is, cfg);
+        let (tr_is, met_is, eq_is, _) = run_regime_backtest(is_bars, &sig_is, regimes_is, &best_rrrs, cfg);
 
         // OOS run
-        let oos_close: Vec<f64> = oos_bars.iter().map(|b| b.close).collect();
-        let oos_ema20 = compute_ema(&oos_close, 20);
-        let raw_oos = create_regime_signals_internal(&oos_close, &oos_ema20, &best_lbs, regimes_oos);
+        let raw_oos = create_regime_signals(oos_bars, &best_lbs, regimes_oos, sig_fn);
         let sig_oos = parse_signals_for(&raw_oos, oos_bars, cfg);
-        let (_, met_oos, _, rets_oos) = run_backtest(oos_bars, &sig_oos, cfg);
+        let (tr_oos, met_oos, _, rets_oos) = run_regime_backtest(oos_bars, &sig_oos, regimes_oos, &best_rrrs, cfg);
+
+        let header_needed = !Path::new(&cfg.export_path).exists();
+        let window_tag = format!("W{:02}", window_no);
+        if window_no == 1 {
+            export_trades(&tr_is, is_bars, "Regime-WFO", &window_tag, "IS", &cfg.export_path, header_needed);
+        }
+        let header_needed = !Path::new(&cfg.export_path).exists();
+        export_trades(&tr_oos, oos_bars, "Regime-WFO", &window_tag, "OOS", &cfg.export_path, header_needed);
 
         prettyprint_str(&format!("W{:02} IS",  window_no), &met_is,  &lb_tag);
         prettyprint_str(&format!("W{:02} OOS", window_no), &met_oos, &lb_tag);
@@ -2363,21 +2266,15 @@ fn walk_forward_regime(
                 oos_owned = inject_news_candles(oos_bars, NEWS_INJECTION_SEED.wrapping_add(1)); &oos_owned
             } else { oos_bars };
 
-            let is_close_rb: Vec<f64> = is_w.iter().map(|b| b.close).collect();
-            let is_ema20_rb = compute_ema(&is_close_rb, 20);
-            let raw_is_rb = create_regime_signals_internal(&is_close_rb, &is_ema20_rb, &lbs_rb, regimes_is);
+            let raw_is_rb = create_regime_signals(is_w, &lbs_rb, regimes_is, sig_fn);
             let mut sig_is_rb = parse_signals_for(&raw_is_rb, is_w, &cfg_rb);
             if opts.drift_on { sig_is_rb = drift_entries(&sig_is_rb); }
-            let (_, met_is_rb, _, _) = run_backtest(is_w, &sig_is_rb, &cfg_rb);
+            let (_, met_is_rb, _, _) = run_regime_backtest(is_w, &sig_is_rb, regimes_is, &best_rrrs, &cfg_rb);
 
-            let oos_close_rb: Vec<f64> = oos_w.iter().map(|b| b.close).collect();
-            let oos_ema20_rb = compute_ema(&oos_close_rb, 20);
-            // Renamed from raw_is_rb (was reusing the IS-named variable for the
-            // OOS phase, confusing, behaviour unchanged).
-            let raw_oos_rb = create_regime_signals_internal(&oos_close_rb, &oos_ema20_rb, &lbs_rb, regimes_oos);
+            let raw_oos_rb = create_regime_signals(oos_w, &lbs_rb, regimes_oos, sig_fn);
             let mut sig_oos_rb = parse_signals_for(&raw_oos_rb, oos_w, &cfg_rb);
             if opts.drift_on { sig_oos_rb = drift_entries(&sig_oos_rb); }
-            let (_, met_oos_rb, _, _) = run_backtest(oos_w, &sig_oos_rb, &cfg_rb);
+            let (_, met_oos_rb, _, _) = run_regime_backtest(oos_w, &sig_oos_rb, regimes_oos, &best_rrrs, &cfg_rb);
 
             prettyprint_str(&format!("W{:02} IS+{}",  window_no, label), &met_is_rb,  &lb_tag_rb);
             prettyprint_str(&format!("W{:02} OOS+{}", window_no, label), &met_oos_rb, &lb_tag_rb);
@@ -2385,7 +2282,7 @@ fn walk_forward_regime(
 
         if eq_is_first.is_none() { eq_is_first = Some(eq_is); }
         all_oos_rets.extend_from_slice(&rets_oos);
-        cur_start = cur_end;
+        cur_start = oos_e as i64;
         window_no += 1;
     }
 
@@ -2400,9 +2297,8 @@ fn walk_forward_regime(
 
 /// Run the full pipeline with regime segmentation. Use this entry point
 /// instead of `run()` when you have a custom regime detector or label set.
-/// The signal function (`sig_fn`) is still consulted for the IS/OOS
-/// baseline + classic optimisation phases; the WFO+regime path uses the
-/// regime-rotated EMA crossover internally.
+/// Every bar trades `sig_fn` at the lookback chosen for its regime, with
+/// that regime's target; both are chosen on the window's training bars.
 pub fn run_with_regime(
     bars: &[Bar], strategy: &str, sig_fn: RawSignalsFn, regime_cfg: RegimeConfig,
 ) {
@@ -2420,7 +2316,7 @@ pub fn run_with_regime(
     run_robustness_tests(&bars, base.best_lb, base.best_rrr, &cfg, sig_fn);
 
     println!("\n Running Walk-Forward Windows (regime-rotated LB) ");
-    walk_forward_regime(&bars, &mut cfg, &regime_cfg, &base.eq_is_raw);
+    walk_forward_regime(&bars, &mut cfg, &regime_cfg, &base.eq_is_raw, sig_fn);
 
     println!("\nTotal runtime: {:.2}s", total_start.elapsed().as_secs_f64());
 }
@@ -2432,6 +2328,7 @@ pub fn run_with_regime_cfg(
     bars: &[Bar], strategy: &str, sig_fn: RawSignalsFn,
     regime_cfg: RegimeConfig, mut cfg: Config,
 ) {
+    validate_wfo_window(bars.len(), &cfg);
     let _ledger = LedgerGuard::acquire(&cfg.export_path);
     let total_start = std::time::Instant::now();
     let bars = age_dataset(bars.to_vec(), AGE_DATASET);
@@ -2443,9 +2340,11 @@ pub fn run_with_regime_cfg(
     if let Some(ref met) = base.met_oos_opt { prettyprint("Baseline OOS", met, None); }
     run_robustness_tests(&bars, base.best_lb, base.best_rrr, &cfg, sig_fn);
     println!("\n Running Walk-Forward Windows (regime-rotated LB) ");
-    walk_forward_regime(&bars, &mut cfg, &regime_cfg, &base.eq_is_raw);
+    walk_forward_regime(&bars, &mut cfg, &regime_cfg, &base.eq_is_raw, sig_fn);
     println!("\nTotal runtime: {:.2}s", total_start.elapsed().as_secs_f64());
 }
 
+#[cfg(test)]
+mod engine_tests;
 #[cfg(test)]
 mod export_tests;

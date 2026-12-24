@@ -246,7 +246,11 @@ fn run_backtest_mode(args: &[String]) -> Result<(), String> {
     cfg.sl_override = Some(argument(args, "--sl-percentage")?.parse().map_err(|error: std::num::ParseFloatError| error.to_string())?);
     cfg.use_tp = parse_bool(&argument(args, "--use-tp")?, "--use-tp")?;
     cfg.tp_percentage = argument(args, "--tp-percentage")?.parse().map_err(|error: std::num::ParseFloatError| error.to_string())?;
-    cfg.use_forex = parse_bool(&argument(args, "--forex")?, "--forex")?;
+    // In forex mode the two distances above are pips and results are in R.
+    if parse_bool(&argument(args, "--forex")?, "--forex")? {
+        (cfg.use_forex, cfg.position_size, cfg.account_size) = (true, 1.0, 1.0);
+        cfg = cfg.with_pip_size_for(&input);
+    }
     cfg.max_hold_bars = argument(args, "--max-hold-bars")?.parse().map_err(|error: std::num::ParseIntError| error.to_string())?;
     cfg.sharpe_bar = argument(args, "--sharpe-mode")? == "bar";
     let result = run_frozen_backtest(&bars, &cfg, lookback, default_ema_signal)?;

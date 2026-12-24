@@ -66,3 +66,14 @@ def test_callback_schema_is_reachable_and_validated(tmp_path):
     path.write_text(json.dumps(base), encoding="utf-8")
     strategy, _ = runner.load_spec(path)
     assert strategy["parameters"] == {"threshold": 1.5}
+
+
+@pytest.mark.parametrize("name,pip", [("EURUSD_1h.csv", 0.0001), ("USDJPY_1h.csv", 0.01)])
+@pytest.mark.filterwarnings("ignore:PIP_SIZE")
+def test_forex_spec_distances_are_pips(name, pip):
+    worker = load_module("mc_bar_worker_forex", ROOT / "mc_bar_permutation" / "worker.py")
+    cfg = worker.config_from_spec(
+        {"forex_mode": True, "sl_percentage": 30, "tp_percentage": 90}, name)
+    assert (cfg.pip_size, cfg.position_size, cfg.account_size) == (pip, 1.0, 1.0)
+    assert cfg.sl_percentage == pytest.approx(30 * pip)
+    assert cfg.tp_percentage == pytest.approx(90 * pip)

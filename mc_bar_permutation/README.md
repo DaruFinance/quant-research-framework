@@ -42,6 +42,10 @@ fees, slippage and funding enabled. Set `strategy.kind` to `python-callable` and
 `(dataframe, lookback, parameters)` and must return one causal raw position
 signal per bar using `-1`, `0` or `1`; zero means hold the current target.
 
+With `forex_mode` on, `sl_percentage`, `tp_percentage` and `slippage_pct` are
+pips (30, 90 and 0.03 are the engine's defaults), results are in R, and the pip
+size comes from the input file name (0.01 for JPY pairs).
+
 This explicit fallback reruns the Python engine and writes a compressed NumPy
 ledger. Unsupported strategies and malformed signals fail before a result is
 recorded.
