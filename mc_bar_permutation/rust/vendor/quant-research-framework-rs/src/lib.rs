@@ -69,7 +69,7 @@ const USE_OOS2: bool = false;
 /// name does not refer to an established financial metric; see README.
 pub const OPT_METRIC: &str = "Sharpe";
 pub const MIN_TRADES: usize = 10;
-pub const SMART_OPTIMIZATION: bool = true;
+pub const SMART_OPTIMIZATION: bool = false;
 const DRAWDOWN_CONSTRAINT: Option<f64> = None;
 const USE_MONTE_CARLO: bool = true;
 const MC_MODE: MonteCarloMode = MonteCarloMode::Resampling;

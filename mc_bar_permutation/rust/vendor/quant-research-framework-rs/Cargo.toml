@@ -121,6 +121,11 @@ name = "_parity_multitest"
 path = "examples/_parity_multitest.rs"
 required-features = ["overfit"]
 
+[[example]]
+name = "statistical_study"
+path = "examples/statistical_study.rs"
+required-features = ["overfit"]
+
 [profile.release]
 opt-level = 3
 lto = true

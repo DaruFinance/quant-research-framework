@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The 10% profit-factor rule in the lookback search is off by default
+  (`SMART_OPTIMIZATION`). On made-up series with a known edge it did not raise
+  the out-of-sample result. Set it to `True` to switch it on.
+
 ### Fixed
 
 - A session ends at its end time and at every change of New York date. Files

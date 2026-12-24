@@ -73,7 +73,7 @@ OPT_METRIC          = "Sharpe"              # ROI, PF, Sharpe, WinRate, Exp, Max
 # two are different statistics by design; see the paper's Sharpe-convention note.
 SHARPE_MODE         = "trade"               # "trade" | "bar"
 MIN_TRADES          = 10
-SMART_OPTIMIZATION  = True    # True to skip spiky optimisations
+SMART_OPTIMIZATION  = False   # True: skip a lookback whose PF is >10% above a neighbour's
 DRAWDOWN_CONSTRAINT = None    # Skip optimizations with a drawdown higher than the value input. Use "None" for OFF
 
 PRINT_EQUITY_CURVE  = True                       # plot
@@ -279,7 +279,7 @@ class Config:
     opt_metric: str = "Sharpe"
     sharpe_mode: str = "trade"
     min_trades: int = 10
-    smart_optimization: bool = True
+    smart_optimization: bool = False
     drawdown_constraint: Optional[float] = None
     fast_ema_span: int = 20
 
