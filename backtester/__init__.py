@@ -3009,7 +3009,7 @@ def _classic_single_run_impl(df):
 
 
 # 11. WALK-FORWARD (only windows)
-def _run_wfo_window(is_df, oos_df, lb, window_tag, regimes_is, regimes_oos, rb_scenarios, export_is=False, best_lbs=None):
+def _run_wfo_window(is_df, oos_df, lb, window_tag, regimes_is, regimes_oos, rb_scenarios, export_is=False, best_lbs=None, rrr=None):
     """
     Backtest a single WFO window (IS + OOS), optionally with robustness tweaks.
 
@@ -3018,6 +3018,9 @@ def _run_wfo_window(is_df, oos_df, lb, window_tag, regimes_is, regimes_oos, rb_s
     used for the whole window. The WFO walk cadence (window boundaries) is
     decided by the caller and is *not* affected by regime changes, only the
     per-bar choice of LB inside the window changes.
+
+    `rrr` is the target multiple chosen on the training bars; it applies to
+    every run of the window. `None` keeps the configured target.
     """
     use_regime = best_lbs is not None
 
@@ -3036,7 +3039,11 @@ def _run_wfo_window(is_df, oos_df, lb, window_tag, regimes_is, regimes_oos, rb_s
         sig = parse_signals(raw, dfi['time'])
         if drift:
             sig = drift_entries(sig)
-        return backtest(dfi, sig)
+        with _target(rrr):
+            res = backtest(dfi, sig)
+        if rrr is not None:
+            res[1]['RRR'] = rrr
+        return res
 
     bs_lbs = best_lbs if use_regime else None
     lb_tag = (",".join(f"{r}:{v}" for r, v in best_lbs.items() if v is not None)
@@ -3350,14 +3357,15 @@ def _walk_forward_default_path(df, met_is_baseline, eq_is_baseline, rb_scenarios
         else:   # by trade-count
             is_win_start = _wfo_is_start(cur_start, first_is_start)
             is_df_roll   = df.iloc[is_win_start:cur_start].reset_index(drop=True)
-            lb_roll, _   = optimiser(is_df_roll, range(*LOOKBACK_RANGE), OPT_METRIC, MIN_TRADES)
+            lb_roll, met_roll = optimiser(is_df_roll, range(*LOOKBACK_RANGE), OPT_METRIC, MIN_TRADES)
             if not lb_roll:
                 break
             dfo_tmp      = df.iloc[cur_start:n].reset_index(drop=True)
             raw_tmp      = create_raw_signals(compute_indicators(dfo_tmp, lb_roll), lb_roll)
             raw_tmp      = filter_raw_signals(raw_tmp, None)          # just dirs
             sig_tmp      = parse_signals(raw_tmp, dfo_tmp['time'])
-            tr_tmp, _, _, _, _ = backtest(dfo_tmp, sig_tmp)
+            with _target(met_roll.get('RRR')):
+                tr_tmp, _, _, _, _ = backtest(dfo_tmp, sig_tmp)
             if not tr_tmp:
                 cur_end = n
             else:
@@ -3367,7 +3375,7 @@ def _walk_forward_default_path(df, met_is_baseline, eq_is_baseline, rb_scenarios
         # --- configured IS window, followed by current OOS ----------------
         is_win_start = _wfo_is_start(cur_start, first_is_start)
         is_df_roll   = df.iloc[is_win_start:cur_start].reset_index(drop=True)
-        lb_roll, _   = optimiser(is_df_roll, range(*LOOKBACK_RANGE), OPT_METRIC, MIN_TRADES)
+        lb_roll, met_roll = optimiser(is_df_roll, range(*LOOKBACK_RANGE), OPT_METRIC, MIN_TRADES)
         if not lb_roll:
             break
         if EMIT_OPT_SURFACE:
@@ -3383,7 +3391,8 @@ def _walk_forward_default_path(df, met_is_baseline, eq_is_baseline, rb_scenarios
             regimes_is=None,
             regimes_oos=None,
             rb_scenarios=rb_scenarios,
-            export_is=(window_no == 1)  # only export IS for first WFO window
+            export_is=(window_no == 1),  # only export IS for first WFO window
+            rrr=met_roll.get('RRR'),
         )
         if eq_is_first is None:
             eq_is_first = eq_is_window

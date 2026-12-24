@@ -75,3 +75,55 @@ def test_costs_can_change_the_chosen_multiple(monkeypatch):
         monkeypatch.setattr(bt, "FUNDING_FEE", 0.2)
         moved += free != bt._search_target(dfi, sig)[0]
     assert moved
+
+
+# --- walk-forward ----------------------------------------------------------
+WFO = dict(BACKTEST_CANDLES=1_200, OOS_CANDLES=1_800, USE_WFO=True,
+           WFO_TRIGGER_MODE="candles", WFO_TRIGGER_VAL=600,
+           ROBUSTNESS_SCENARIOS={"fee": ("FEE_SHOCK",)})
+
+
+@pytest.mark.parametrize("mode,val", [("candles", 600), ("trades", 15)])
+def test_every_run_of_a_window_uses_the_target_found_in_training(
+        monkeypatch, tmp_path, mode, val):
+    for name, value in dict(WFO, WFO_TRIGGER_MODE=mode, WFO_TRIGGER_VAL=val,
+                            EXPORT_PATH=str(tmp_path / "t.csv")).items():
+        monkeypatch.setattr(bt, name, value)
+    found, used, searching = [], [], []
+    optimiser, backtest = bt.optimiser, bt.backtest
+
+    def spy_optimiser(*a, **k):
+        searching.append(1)
+        lb, met = optimiser(*a, **k)
+        searching.pop()
+        found.append(met["RRR"])
+        used.append(set())
+        return lb, met
+
+    def spy_backtest(*a, **k):
+        if not searching:
+            used[-1].add(bt.TP_PERCENTAGE)
+        return backtest(*a, **k)
+
+    monkeypatch.setattr(bt, "optimiser", spy_optimiser)
+    monkeypatch.setattr(bt, "backtest", spy_backtest)
+    bt.walk_forward(make_df(3_000, seed=3), None, np.array([1.0]))
+    assert set(found) != {3}                        # not just the default
+    assert used == [{rrr * bt.SL_PERCENTAGE} for rrr in found]
+    assert bt.TP_PERCENTAGE == 3.0
+
+
+def test_window_result_equals_a_direct_backtest_with_the_found_target(
+        monkeypatch, tmp_path):
+    for name, value in dict(WFO, EXPORT_PATH=str(tmp_path / "t.csv")).items():
+        monkeypatch.setattr(bt, name, value)
+    df = make_df(3_000, seed=3)
+    rets, *_ = bt.walk_forward(df, None, np.array([1.0]))
+    expected = []
+    for start in range(1_200, 3_000, 600):
+        lb, met = bt.optimiser(df.iloc[start - 1_200:start].reset_index(drop=True),
+                               range(12, 24), "Sharpe", 1)
+        dfi, sig = _signals(df.iloc[start:start + 600].reset_index(drop=True), lb)
+        with bt._target(met["RRR"]):
+            expected.extend(bt.backtest(dfi, sig)[3])
+    assert rets == pytest.approx(expected, rel=1e-12)
