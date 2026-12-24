@@ -690,7 +690,8 @@ def load_ohlc(path: str) -> pd.DataFrame:
     # OHLC CSVs and their parity remain byte-identical.
     _avail = pd.read_csv(path, nrows=0).columns
     _cols = ['time', 'open', 'high', 'low', 'close'] + (['volume'] if 'volume' in _avail else [])
-    df = pd.read_csv(path, usecols=_cols)
+    # The default parser can be off in the last digit; this one reads every price exactly.
+    df = pd.read_csv(path, usecols=_cols, float_precision='round_trip')
     if 'volume' in _cols:
         df['volume'] = df['volume'].fillna(0.0)
     # 1) Parse UNIX seconds as UTC timestamps

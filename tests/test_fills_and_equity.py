@@ -148,3 +148,11 @@ def test_stop_wins_when_one_bar_touches_both_levels():
     entry = 100.0 * (1 + SLIP)
     trades, *_ = _run([FLAT, FLAT, (100.0, 104.0, 98.0, 100.0), FLAT], {1: LONG})
     assert trades[0][4] == pytest.approx(entry * 0.99 * (1 - SLIP), rel=1e-12)
+
+
+def test_prices_are_read_exactly(tmp_path):
+    prices = [99.97000899730081, 100.03000900270082, 1.1234567890123457, 0.07 * 1.0003]
+    path = tmp_path / "bars.csv"
+    path.write_text("time,open,high,low,close\n" + "".join(
+        f"{3600 * i},{p!r},{p!r},{p!r},{p!r}\n" for i, p in enumerate(prices)))
+    assert bt.load_ohlc(str(path))["open"].tolist() == prices
