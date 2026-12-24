@@ -156,3 +156,9 @@ def test_prices_are_read_exactly(tmp_path):
     path.write_text("time,open,high,low,close\n" + "".join(
         f"{3600 * i},{p!r},{p!r},{p!r},{p!r}\n" for i, p in enumerate(prices)))
     assert bt.load_ohlc(str(path))["open"].tolist() == prices
+
+
+def test_a_loss_on_the_first_trade_counts_in_the_drawdown():
+    trades, metrics, *_ = _run([FLAT, FLAT, (100.0, 100.1, 98.0, 98.5), FLAT], {1: LONG})
+    assert len(trades) == 1 and metrics["ROI"] < 0
+    assert metrics["MaxDrawdown"] == pytest.approx(-metrics["ROI"], rel=1e-12)

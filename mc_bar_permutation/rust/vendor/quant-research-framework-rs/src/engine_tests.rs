@@ -227,3 +227,25 @@ fn the_walk_forward_summary_is_in_r_in_forex_mode() {
     let text = wfo_summary("WFO Summary", &[0.002, -0.001], 1.0, false);
     assert!(text.contains("Total OOS ROI: $100.00") && text.contains("Final equity: $100100.00"), "{text}");
 }
+
+#[test]
+fn the_search_keeps_the_target_with_the_best_net_result() {
+    let mut cfg = config("target");
+    cfg.funding_fee = 0.2;                     // costs grow with the holding time
+    let (mut chosen, mut costs_matter) = (HashSet::new(), false);
+    for seed in 1..=40 {
+        let bars = walk(1_500, seed);
+        let sig = signals(&bars, 16, &cfg);
+        let run = |rrr: usize| run_backtest(&bars, &sig, &cfg.with_rrr(Some(rrr)));
+        let net: Vec<f64> = (1..=3).map(|k| run(k).1.roi).collect();
+        let gross: Vec<f64> = (1..=3).map(|k| run(k).0.iter().map(|t| t.gross_pnl).sum()).collect();
+        let first_best = |v: &[f64]| 1 + (0..3).rev().max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap();
+        let met = search_target(&bars, &sig, &cfg);
+        assert_eq!(met.rrr, Some(first_best(&net)), "seed {seed}: {net:?}");
+        assert_eq!(met.roi, net[met.rrr.unwrap() - 1]);
+        chosen.insert(met.rrr);
+        costs_matter |= first_best(&gross) != first_best(&net);
+    }
+    // The data exercise the choice, and some choices differ without costs.
+    assert!(chosen.len() > 1 && costs_matter);
+}
