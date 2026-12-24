@@ -1,0 +1,204 @@
+{
+  "date_utc": "2026-12-24",
+  "scope": "WSL2 on a computer shared with other work; serial execution; all BLAS thread counts set to 1; fresh processes, without resetting OS or library caches; walk-forward: median of five runs; matched execution: one run per engine",
+  "dataset": {
+    "instrument": "BTCUSDT spot",
+    "interval": "30m",
+    "bars": 150000,
+    "first_utc": "2017-11-01T00:00:00Z",
+    "last_utc": "2026-05-28T10:30:00Z",
+    "sha256": "6ba414b666f71b20e38915dc9a99144d9f71c24bb1007d53be281b9cd861ce87"
+  },
+  "wfo": {
+    "boundary": "one fresh process per engine; 10 fixed configurations (5 signal families x 2 lookbacks); 10000 IS + 140000 OOS; 28 windows; WFO only; first Python JIT included; Rust compilation excluded; persisted ledgers included",
+    "python": {
+      "wall_s": 58.87,
+      "user_s": 55.53,
+      "sys_s": 0.64,
+      "cpu_s": 56.17,
+      "max_rss_kb": 298724
+    },
+    "rust": {
+      "wall_s": 7.59,
+      "user_s": 5.69,
+      "sys_s": 0.17,
+      "cpu_s": 5.86,
+      "max_rss_kb": 10496
+    },
+    "python_over_rust_wall_ratio": 7.756258234519104,
+    "python_over_rust_cpu_ratio": 9.585324232081911,
+    "python_over_rust_rss_ratio": 28.460746951219512,
+    "runs": [
+      {
+        "python": {
+          "wall_s": 58.87,
+          "user_s": 55.53,
+          "sys_s": 0.64,
+          "max_rss_kb": 298724,
+          "cpu_pct": "95%"
+        },
+        "rust": {
+          "wall_s": 7.45,
+          "user_s": 5.67,
+          "sys_s": 0.18,
+          "max_rss_kb": 9984,
+          "cpu_pct": "78%"
+        },
+        "wall_ratio": 7.902013422818792
+      },
+      {
+        "python": {
+          "wall_s": 59.44,
+          "user_s": 56.2,
+          "sys_s": 0.68,
+          "max_rss_kb": 298080,
+          "cpu_pct": "95%"
+        },
+        "rust": {
+          "wall_s": 7.59,
+          "user_s": 5.67,
+          "sys_s": 0.16,
+          "max_rss_kb": 10496,
+          "cpu_pct": "76%"
+        },
+        "wall_ratio": 7.831357048748353
+      },
+      {
+        "python": {
+          "wall_s": 51.33,
+          "user_s": 48.57,
+          "sys_s": 0.47,
+          "max_rss_kb": 299988,
+          "cpu_pct": "95%"
+        },
+        "rust": {
+          "wall_s": 7.55,
+          "user_s": 5.69,
+          "sys_s": 0.17,
+          "max_rss_kb": 10496,
+          "cpu_pct": "77%"
+        },
+        "wall_ratio": 6.798675496688742
+      },
+      {
+        "python": {
+          "wall_s": 55.92,
+          "user_s": 52.6,
+          "sys_s": 0.56,
+          "max_rss_kb": 299404,
+          "cpu_pct": "95%"
+        },
+        "rust": {
+          "wall_s": 7.8,
+          "user_s": 5.83,
+          "sys_s": 0.13,
+          "max_rss_kb": 9984,
+          "cpu_pct": "76%"
+        },
+        "wall_ratio": 7.1692307692307695
+      },
+      {
+        "python": {
+          "wall_s": 62.83,
+          "user_s": 57.99,
+          "sys_s": 0.85,
+          "max_rss_kb": 297144,
+          "cpu_pct": "93%"
+        },
+        "rust": {
+          "wall_s": 9.18,
+          "user_s": 6.27,
+          "sys_s": 0.2,
+          "max_rss_kb": 10496,
+          "cpu_pct": "70%"
+        },
+        "wall_ratio": 6.844226579520697
+      }
+    ],
+    "validation": {
+      "strategies": 10,
+      "windows_each": 28,
+      "ledger_rows_each_engine": 40511,
+      "max_metric_abs_delta": 1.8118839761882555e-13
+    }
+  },
+  "matched_execution": {
+    "boundary": "one fresh process per engine; one OHLC and one frozen-event CSV load; 10 serial long-only full-history passes; event generation excluded; no WFO, optimization, SL/TP, funding, strategy calculation or warm-up; normalized ledger output included",
+    "combined_execution_charge_per_fill": 0.0007,
+    "events_sha256": "cf937455503e1b0cb3cb69784dbc3833d7c7b718a6c0b6d024f58ad0807d0efe",
+    "timing_resolution_s": 0.01,
+    "results": [
+      {
+        "engine": "QRF Rust",
+        "version": "0.7.6",
+        "wall_s": 0.54,
+        "user_s": 0.06,
+        "sys_s": 0.06,
+        "max_rss_kb": 17664,
+        "engine_elapsed_s": 0.009954
+      },
+      {
+        "engine": "QRF Python",
+        "version": "0.7.6",
+        "wall_s": 3.56,
+        "user_s": 2.28,
+        "sys_s": 0.4,
+        "max_rss_kb": 285832,
+        "engine_elapsed_s": 0.565459
+      },
+      {
+        "engine": "Backtesting.py",
+        "version": "0.6.5",
+        "wall_s": 12.92,
+        "user_s": 11.54,
+        "sys_s": 0.45,
+        "max_rss_kb": 181076,
+        "engine_elapsed_s": 9.047147
+      },
+      {
+        "engine": "vectorbt",
+        "version": "1.0.0",
+        "wall_s": 20.1,
+        "user_s": 16.16,
+        "sys_s": 1.37,
+        "max_rss_kb": 544360,
+        "engine_elapsed_s": 8.724511
+      }
+    ],
+    "validation": {
+      "strategies": 10,
+      "trades_each_engine": 20137,
+      "exact_columns": [
+        "strategy",
+        "trade_id",
+        "side",
+        "entry_idx",
+        "exit_idx"
+      ],
+      "exact_float_columns": [
+        "entry_price",
+        "exit_price",
+        "quantity"
+      ],
+      "max_float_abs_delta": 7.275957614183426e-12,
+      "rtol": 1e-10,
+      "atol": 1e-08
+    }
+  },
+  "environment": {
+    "platform": "Linux 6.6.87.2-microsoft-standard-WSL2 x86_64; glibc 2.35",
+    "python": "3.10.12",
+    "numpy": "2.2.6",
+    "pandas": "2.3.3",
+    "numba": "0.65.1",
+    "rustc": "1.97.1"
+  },
+  "source_sha256": {
+    "rust src/lib.rs": "30d80b888e510fffd3f656ee7cca593c31385476815dc5a34a139c2b38f7fcf2",
+    "rust tools/bench_paper.py": "08bc7a7fda7091cc57cd00409ed9251bedcde085f8095b6973b75269098f6368",
+    "rust tools/bench_python_wfo.py": "a3431145d018221b184e41dfc5ef6fe5d5513fd9aef8a5327379c5704622b7f9",
+    "rust examples/wfo_benchmark.rs": "066a5b3692c1a3f1db6136079501e6f4da0a4bd6defda25728fd7af2e4f3efca",
+    "rust examples/execution_benchmark.rs": "0187e7daf174ad51f48f4f7d3797bce5971b2f9c6c78f052f489c6f28c9dfb12",
+    "python backtester/__init__.py": "95c918c91711abf6d7c1c00eb4f8221769a3ab2fa31b902cd6e2c1096343dbb3"
+  }
+}

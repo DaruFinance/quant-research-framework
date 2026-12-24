@@ -189,7 +189,7 @@ inference inside `detect_regimes(df)`, return labels.
 
 ## A Rust port exists too
 
-If you want the same pipeline but ~24× faster, see
+If you want the same pipeline but faster, see
 [`quant-research-framework-rs`](https://github.com/DaruFinance/quant-research-framework-rs), it
 ships the same IS/OOS + WFO + robustness loop as `backtester.py` and has
 a parallel `examples/atr_cross.rs` that produces bit-identical IS/OOS

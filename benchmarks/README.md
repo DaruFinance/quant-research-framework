@@ -1,9 +1,9 @@
 # Performance measurements
 
-These single-run observations are recorded in
-[`2026-09-07-results.json`](2026-09-07-results.json). For current code, use
-this record rather than the paper's older workload. Each engine started in a
-fresh process, although OS and library caches were not reset.
+The results are recorded in
+[`2026-12-24-results.json`](2026-12-24-results.json). Each engine started in a
+fresh process, although OS and library caches were not reset. The computer was
+shared with other work, so the times are higher than on an idle machine.
 
 Python's first actual in-process JIT work is included. No sample is presented
 as a cold-cache or steady-state measurement.
@@ -31,8 +31,8 @@ historical cadence gaps.
 
 ## Full walk-forward workload
 
-One fresh Python process and one fresh Rust process each run ten fixed
-configurations, consisting of five signal families with two lookbacks each.
+Each run starts one fresh Python process and one fresh Rust process, with ten
+fixed configurations: five signal families with two lookbacks each.
 Every configuration covers 10,000 in-sample bars and 140,000 out-of-sample
 bars in 28 windows. The run includes fees, slippage, funding, dynamic RRR
 selection and persisted trade ledgers.
@@ -43,12 +43,12 @@ is excluded.
 
 | Engine | Wall | User + sys | Peak RSS |
 |---|---:|---:|---:|
-| Python reference | 112.37 s | 109.60 s | 287.37 MiB |
-| Rust port | 7.20 s | 5.54 s | 10.75 MiB |
+| Python reference | 58.87 s | 56.17 s | 291.72 MiB |
+| Rust port | 7.59 s | 5.86 s | 10.25 MiB |
 
-This batch recorded 15.61 times less wall time and 26.73 times less peak
-memory for Rust. All ten ledger row counts matched, with a largest
-deterministic metric difference of `6.67e-14`.
+Each figure is the median of five runs. By these medians Rust took 7.76 times less wall time
+and 28.46 times less peak memory. All ten ledger row counts matched, with a
+largest metric difference of `1.81e-13`.
 
 Runners are `tools/bench_python_wfo.py` and `examples/wfo_benchmark.rs` in the
 Rust repository.
@@ -77,13 +77,13 @@ taker fee plus a 2 bp slippage proxy with no price offset.
 
 | Engine | Version | Whole-process wall | Engine loop | Peak RSS |
 |---|---:|---:|---:|---:|
-| QRF Rust | 0.7.6 | 0.46 s | 0.0104 s | 17.50 MiB |
-| QRF Python | 0.7.6 | 2.66 s | 0.414 s | 280.10 MiB |
-| Backtesting.py | 0.6.5 | 7.43 s | 5.92 s | 180.22 MiB |
-| vectorbt | 1.0.0 | 8.43 s | 3.06 s | 479.75 MiB |
+| QRF Rust | 0.7.6 | 0.54 s | 0.0100 s | 17.25 MiB |
+| QRF Python | 0.7.6 | 3.56 s | 0.565 s | 279.13 MiB |
+| Backtesting.py | 0.6.5 | 12.92 s | 9.05 s | 176.83 MiB |
+| vectorbt | 1.0.0 | 20.10 s | 8.72 s | 531.60 MiB |
 
 `/usr/bin/time` resolves to 0.01 seconds, limiting the precision of the
-0.46-second observation. Across all four engines, all 20,137 trades matched on
+0.54-second observation. Across all four engines, all 20,137 trades matched on
 chronology, side, prices and normalized quantity. The largest numeric ledger
 difference was `7.28e-12`.
 

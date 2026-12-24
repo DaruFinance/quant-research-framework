@@ -358,12 +358,13 @@ and persisted ledgers are included; Rust compilation is excluded.
 
 | Engine | Wall | User + sys | Peak RSS |
 |---|---:|---:|---:|
-| Python reference | 112.37 s | 109.60 s | 287.37 MiB |
-| Rust port | 7.20 s | 5.54 s | 10.75 MiB |
+| Python reference | 58.87 s | 56.17 s | 291.72 MiB |
+| Rust port | 7.59 s | 5.86 s | 10.25 MiB |
 
-This single batch observed 15.61 times less wall time and 26.73 times less
-peak memory for Rust. All ten ledger row counts matched, and the largest
-deterministic metric difference was `6.67e-14`. This is one observation under
+Each figure is the median of five runs on a computer shared with other work.
+By these medians Rust took 7.76 times less wall time and 28.46 times less peak
+memory; the wall-time ratio of single runs was 6.8 to 7.9. All ten ledger
+row counts matched, and the largest metric difference was `1.81e-13`. This is
 the stated workload, not a general speed guarantee.
 
 A separate matched execution test compares QRF, vectorbt and Backtesting.py
