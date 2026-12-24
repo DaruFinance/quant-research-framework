@@ -2,6 +2,8 @@
 
 Every expected number comes from the bars and the settings below.
 """
+import warnings
+
 import pytest
 
 import backtester as bt
@@ -104,3 +106,12 @@ def test_a_stop_distance_is_required(monkeypatch):
     monkeypatch.setattr(bt, "SL_PERCENTAGE", 0.0)
     with pytest.raises(ValueError, match="stop distance"):
         _run([FLAT] * 4, {1: LONG})
+
+
+@pytest.mark.parametrize("name,pip", [("USDJPY_1h.csv", 0.01), ("usdjpy_1h.csv", 0.01),
+                                      ("eurusd_1h.csv", 0.0001)])
+def test_the_pip_size_does_not_depend_on_the_case_of_the_file_name(monkeypatch, name, pip):
+    monkeypatch.delenv("BT_PIP_SIZE", raising=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert bt._resolve_pip_size(name) == pip

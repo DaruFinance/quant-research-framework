@@ -179,7 +179,7 @@ def _resolve_pip_size(csv_path: str) -> float:
             return float(override)
         except ValueError:
             raise ValueError(f"BT_PIP_SIZE={override!r} is not a valid float")
-    if "JPY" in csv_path:
+    if "JPY" in csv_path.upper():
         import warnings
         warnings.warn(
             f"PIP_SIZE auto-set to 0.01 because CSV path {csv_path!r} contains "
