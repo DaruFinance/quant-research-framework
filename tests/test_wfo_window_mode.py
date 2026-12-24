@@ -240,3 +240,21 @@ def test_too_little_data_for_one_training_window_is_an_error(monkeypatch, tmp_pa
     with pytest.raises(ValueError, match="not enough data: 10000 bars"):
         _windows(monkeypatch, tmp_path, df,
                  backtest_candles=10_000, oos_candles=90_000)
+
+
+def test_trade_count_windows_end_only_when_the_count_is_reached(monkeypatch, tmp_path):
+    """With fewer trades left than the trigger, the window runs to the end."""
+    df = bt.load_ohlc(str(REAL_SOL)).iloc[:16_000].reset_index(drop=True)
+    settings = dict(backtest_candles=10_000, oos_candles=6_000,
+                    wfo_trigger_mode="trades", wfo_trigger_val=25)
+    seen = _windows(monkeypatch, tmp_path, df, **settings)
+    assert [i for _, test in seen for i in test] == list(range(10_000, 16_000))
+    counts = []
+    for _, test in seen:
+        part = df.iloc[test].reset_index(drop=True)
+        dfi = bt.compute_indicators(part, 50)
+        sig = bt.parse_signals(bt.create_raw_signals(dfi, 50), dfi["time"])
+        counts.append(len(bt.backtest(dfi, sig)[0]))
+    assert len(counts) > 2
+    assert all(c == 25 for c in counts[:-1])
+    assert counts[-1] <= 25

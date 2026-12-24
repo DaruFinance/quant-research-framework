@@ -3186,6 +3186,14 @@ def _wfo_is_start(cur_start, first_is_start):
     return cur_start - BACKTEST_CANDLES
 
 
+def _trade_window_end(cur_start, trades, n):
+    """End of a window that lasts WFO_TRIGGER_VAL trades: the bar after the
+    last of them closes, or the end of the data if fewer remain."""
+    if len(trades) < WFO_TRIGGER_VAL:
+        return n
+    return min(cur_start + int(trades[WFO_TRIGGER_VAL - 1][2]) + 1, n)
+
+
 def _build_rb_scenarios():
     """Extracted from the pre-#5 _walk_forward_impl body verbatim so
     every registered route consumes an identical rb_scenarios list.
@@ -3272,11 +3280,7 @@ def _walk_forward_regime_path(df, met_is_baseline, eq_is_baseline, rb_scenarios)
                 raw_p = filter_raw_signals(raw_p, regimes_p)
                 sig_p = parse_signals(raw_p, dfi_p['time'])
                 tr_p, _, _, _, _ = backtest(dfi_p, sig_p)
-                if not tr_p:
-                    cur_end = n
-                else:
-                    idx     = min(WFO_TRIGGER_VAL, len(tr_p)) - 1
-                    cur_end = min(cur_start + tr_p[idx][2] + 1, n)
+                cur_end = _trade_window_end(cur_start, tr_p, n)
 
             # --- IS slice + per-regime optimisation -----------------------
             is_win_start = _wfo_is_start(cur_start, first_is_start)
@@ -3366,11 +3370,7 @@ def _walk_forward_default_path(df, met_is_baseline, eq_is_baseline, rb_scenarios
             sig_tmp      = parse_signals(raw_tmp, dfo_tmp['time'])
             with _target(met_roll.get('RRR')):
                 tr_tmp, _, _, _, _ = backtest(dfo_tmp, sig_tmp)
-            if not tr_tmp:
-                cur_end = n
-            else:
-                idx     = min(WFO_TRIGGER_VAL, len(tr_tmp)) - 1
-                cur_end = min(cur_start + tr_tmp[idx][2] + 1, n)
+            cur_end = _trade_window_end(cur_start, tr_tmp, n)
 
         # --- configured IS window, followed by current OOS ----------------
         is_win_start = _wfo_is_start(cur_start, first_is_start)
