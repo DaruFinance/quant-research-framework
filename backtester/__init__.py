@@ -95,8 +95,14 @@ MASK_EXITS = False        # confluence filter: when False (default), the
                           # When True, the rule applies to exits too: useful for
                           # strategies where exit signals also need confirmation.
 
-# Forex mode: when True, use pip-based risk units.
-FOREX_MODE = False        # Convert percentage distances to pip distances.
+# Forex mode: when True, stop, target and slippage are distances in pips and
+# results are in R (one R = the loss at the stop distance). The default stop
+# is wide enough for hourly bars of the major pairs, whose median range is
+# about 13 pips. SL_PERCENTAGE and TP_PERCENTAGE then hold the two distances
+# in price units; set the pips here, not the percentages.
+FOREX_MODE     = False
+FOREX_SL_PIPS  = 30.0
+FOREX_TP_PIPS  = 90.0
 
 CLAMP_RESULTS = False     # When True, every realized trade's pnl-before-costs is
                           # clipped to [-1R, +RRR*R], R being the stop distance
@@ -185,9 +191,9 @@ def _resolve_pip_size(csv_path: str) -> float:
 
 PIP_SIZE   = _resolve_pip_size(CSV_FILE)
 if FOREX_MODE:
-    # turn your percent vars into fraction-of-price pip distances
-    SL_PERCENTAGE *= PIP_SIZE
-    TP_PERCENTAGE *= PIP_SIZE
+    # stop and target as price distances
+    SL_PERCENTAGE = FOREX_SL_PIPS * PIP_SIZE
+    TP_PERCENTAGE = FOREX_TP_PIPS * PIP_SIZE
 if FOREX_MODE:
     # risk is fixed at 1 R
     RISK_AMOUNT   = 1.0
@@ -296,6 +302,8 @@ class Config:
 
     # Forex
     forex_mode: bool = False
+    forex_sl_pips: float = 30.0
+    forex_tp_pips: float = 90.0
     pip_size: float = 0.0001
 
     # Clamp realized pnl-before-costs to [-1R, +RRR*R].
@@ -373,6 +381,8 @@ class Config:
         'confluences': 'CONFLUENCES',
         'mask_exits': 'MASK_EXITS',
         'forex_mode': 'FOREX_MODE',
+        'forex_sl_pips': 'FOREX_SL_PIPS',
+        'forex_tp_pips': 'FOREX_TP_PIPS',
         'pip_size': 'PIP_SIZE',
         'clamp_results': 'CLAMP_RESULTS',
         'filter_regimes': 'FILTER_REGIMES',
@@ -461,19 +471,29 @@ class Config:
         return prev
 
     def with_forex(self, on: bool = True) -> 'Config':
-        """Return a copy with forex-mode defaults applied.
-
-        Mirrors the import-time `if FOREX_MODE:` block in the legacy module:
-        SL/TP get scaled by pip_size, account/risk/position go to 1.0 R-units.
+        """Return a copy in forex mode, with the stop and target taken from
+        `forex_sl_pips` and `forex_tp_pips` and account, risk and position
+        set to 1 (one R). Set those two fields and `pip_size` first.
+        `with_forex(False)` returns to the default account and stop.
         """
         new = Config(**{f.name: getattr(self, f.name) for f in fields(self)})
-        new.forex_mode = on
+        names = ('sl_percentage', 'tp_percentage', 'risk_amount',
+                 'account_size', 'position_size')
+        default = Config()
         if on:
-            new.sl_percentage = self.sl_percentage * new.pip_size
-            new.tp_percentage = self.tp_percentage * new.pip_size
-            new.risk_amount = 1.0
-            new.account_size = 1.0
-            new.position_size = 1.0
+            if not self.forex_mode and any(
+                    getattr(self, n) != getattr(default, n) for n in names[:2]):
+                raise ValueError(
+                    "forex mode takes its stop and target from forex_sl_pips "
+                    "and forex_tp_pips; leave sl_percentage and tp_percentage "
+                    "at their defaults")
+            new.sl_percentage = self.forex_sl_pips * self.pip_size
+            new.tp_percentage = self.forex_tp_pips * self.pip_size
+            new.risk_amount = new.account_size = new.position_size = 1.0
+        elif self.forex_mode:
+            for n in names:
+                setattr(new, n, getattr(default, n))
+        new.forex_mode = on
         return new
 
     def with_sessions(self, on: bool, start: str = "8:00", end: str = "16:50") -> 'Config':
