@@ -965,9 +965,20 @@ def compute_in_flags(times: pd.Series) -> np.ndarray:
     return np.array([in_session(ts) for ts in times], dtype=np.bool_)
 
 
+def _new_day(times: pd.Series) -> np.ndarray:
+    """True where a bar's New York date differs from the bar before it. A
+    session never runs past midnight, so the change of date ends it even when
+    the file has no bar outside the session."""
+    day = times.dt.tz_localize(None).dt.normalize().to_numpy()
+    out = np.zeros(len(day), dtype=np.bool_)
+    out[1:] = day[1:] != day[:-1]
+    return out
+
+
 #  2) Numbacompiled core loop 
 @njit
-def _parse_signals_numba(raw: np.ndarray, in_flags: np.ndarray) -> np.ndarray:
+def _parse_signals_numba(raw: np.ndarray, in_flags: np.ndarray,
+                         new_day: np.ndarray) -> np.ndarray:
     n = raw.shape[0]
     sig = np.zeros(n, np.int8)
     pos = 0
@@ -979,7 +990,7 @@ def _parse_signals_numba(raw: np.ndarray, in_flags: np.ndarray) -> np.ndarray:
             in_prev = False
             continue
 
-        if not in_prev:
+        if not in_prev or new_day[i]:
             pos = r
             in_prev = True
             continue
@@ -1008,7 +1019,8 @@ def parse_signals(raw: np.ndarray, times: pd.Series) -> np.ndarray:
 
     # 2) get the raw flip codes
     raw_i8 = raw.astype(np.int8, copy=False)
-    sig    = _parse_signals_numba(raw_i8, in_flags)
+    new_day = _new_day(times) if TRADE_SESSIONS else np.zeros(raw.shape[0], dtype=np.bool_)
+    sig    = _parse_signals_numba(raw_i8, in_flags, new_day)
 
     # 3) now strip out any flips that fail your confluence
     last_df = _runtime_state['_last_df']
@@ -1260,8 +1272,9 @@ def _prepare_backtest_inputs(df, sig):
         t_start = datetime.strptime(SESSION_START, "%H:%M").time()
         t_end   = datetime.strptime(SESSION_END,   "%H:%M").time()
 
+        # [SESSION_START, SESSION_END), as in in_session().
         session_mask     = ((times.dt.time >= t_start) &
-                            (times.dt.time <= t_end)).to_numpy(np.bool_)
+                            (times.dt.time < t_end)).to_numpy(np.bool_)
         session_idxs     = np.flatnonzero(session_mask).astype(np.int64)
         # v0.2.3 fix: previously this required the bar's local time to
         # *exactly* equal SESSION_END (e.g. 16:50). Bars at any other
@@ -1269,7 +1282,8 @@ def _prepare_backtest_inputs(df, sig):
         # force-close, so positions could carry across out-of-session
         # windows. Mark the LAST in-session bar of each contiguous
         # in-session run instead.
-        next_in = np.concatenate([session_mask[1:], [False]])
+        # A new day ends the run too: files can leave out the closed hours.
+        next_in = np.concatenate([session_mask[1:] & ~_new_day(times)[1:], [False]])
         session_end_mask = session_mask & ~next_in
     else:
         session_idxs     = np.arange(n, dtype=np.int64)
