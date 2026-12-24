@@ -130,19 +130,12 @@ const AGE_DATASET: usize = 0;
 // ============================================================================
 // DATA STRUCTURES
 // ============================================================================
-// Mimic Python pandas iloc negative index behavior
-fn python_iloc_idx(idx: isize, length: usize) -> usize {
-    if idx >= 0 { (idx as usize).min(length) }
-    else if (-idx) as usize <= length { (length as isize + idx) as usize }
-    else { 0 }
-}
-
-/// Resolve a Python iloc slice [start_raw:end_raw] into (usize, usize).
-/// If resolved start >= resolved end, returns (x, x) i.e. empty range.
-fn python_iloc_slice(start_raw: i64, end_raw: i64, length: usize) -> (usize, usize) {
-    let s = python_iloc_idx(start_raw as isize, length);
-    let e = python_iloc_idx(end_raw as isize, length);
-    if s >= e { (s, s) } else { (s, e) }
+/// First bar of the test period: the last `oos_candles` bars, or everything
+/// after the first training window when the data is shorter than that.
+fn test_start(n: usize, cfg: &Config) -> usize {
+    assert!(n > BACKTEST_CANDLES,
+        "not enough data: {n} bars, but the first training window alone needs {BACKTEST_CANDLES}; use a longer file");
+    n.saturating_sub(cfg.oos_candles).max(BACKTEST_CANDLES)
 }
 
 pub mod invariants;
@@ -1551,10 +1544,12 @@ pub fn classic_single_run(all_bars: &[Bar], cfg: &mut Config, strategy: &str, si
         }
     }
     let n = all_bars.len();
-    let oos_candles = cfg.oos_candles;
-    // Mimic Python iloc negative index wrapping
-    let oos_start = python_iloc_idx(n as isize - oos_candles as isize, n);
-    let is_start = python_iloc_idx(n as isize - oos_candles as isize - BACKTEST_CANDLES as isize, n);
+    let oos_start = test_start(n, cfg);
+    if oos_start + cfg.oos_candles > n {
+        println!("Note: {n} bars are fewer than BACKTEST_CANDLES + oos_candles; \
+                  testing on the {} bars after the first training window.", n - oos_start);
+    }
+    let is_start = oos_start - BACKTEST_CANDLES;
     let is_bars = &all_bars[is_start..oos_start];
     let oos_bars = &all_bars[oos_start..n];
     let _is_close: Vec<f64> = is_bars.iter().map(|b| b.close).collect();
@@ -1713,9 +1708,7 @@ fn walk_forward(all_bars: &[Bar], eq_is_baseline: &[f64], cfg: &mut Config, stra
 
     let n = all_bars.len();
     let ni = n as i64;
-    let oos_candles = cfg.oos_candles as i64;
-    // Python: start_total = n - OOS_CANDLES  (can be negative, e.g. 48094-90000 = -41906)
-    let start_total: i64 = ni - oos_candles;
+    let start_total = test_start(n, cfg) as i64;
     let mut cur_start: i64 = start_total;
     let mut window_no = 1usize;
     let mut all_oos_rets: Vec<f64> = Vec::new();
@@ -1725,7 +1718,7 @@ fn walk_forward(all_bars: &[Bar], eq_is_baseline: &[f64], cfg: &mut Config, stra
         let cur_end: i64 = if WFO_TRIGGER_MODE == "candles" {
             (cur_start + WFO_TRIGGER_VAL as i64).min(ni)
         } else {
-            let cs_idx = python_iloc_idx(cur_start as isize, n);
+            let cs_idx = cur_start as usize;
             let is_win_start = cs_idx.saturating_sub(BACKTEST_CANDLES);
             let is_bars_roll = &all_bars[is_win_start..cs_idx];
             let (lb_roll, _) = optimiser(is_bars_roll, cfg, sig_fn);
@@ -1743,8 +1736,8 @@ fn walk_forward(all_bars: &[Bar], eq_is_baseline: &[f64], cfg: &mut Config, stra
         // Python: is_df_roll = df.iloc[is_win_start:cur_start]
         // Python: dfo = df.iloc[cur_start:cur_end]
         let is_raw_start = cur_start - BACKTEST_CANDLES as i64;
-        let (is_s, is_e) = python_iloc_slice(is_raw_start, cur_start, n);
-        let (oos_s, oos_e) = python_iloc_slice(cur_start, cur_end, n);
+        let (is_s, is_e) = (is_raw_start as usize, cur_start as usize);
+        let (oos_s, oos_e) = (cur_start as usize, cur_end as usize);
         let is_bars_roll = &all_bars[is_s..is_e];
         let (lb_roll, _) = optimiser(is_bars_roll, cfg, sig_fn);
         if lb_roll.is_none() { break; }
@@ -1808,8 +1801,7 @@ pub fn walk_forward_collect(
 
     let n = all_bars.len();
     let ni = n as i64;
-    let oos_candles = cfg.oos_candles as i64;
-    let start_total: i64 = ni - oos_candles;
+    let start_total = test_start(n, cfg) as i64;
     let mut cur_start: i64 = start_total;
     let mut window_no = 1usize;
     let mut all_oos_rets: Vec<f64> = Vec::new();
@@ -1820,7 +1812,7 @@ pub fn walk_forward_collect(
         let cur_end: i64 = if WFO_TRIGGER_MODE == "candles" {
             (cur_start + WFO_TRIGGER_VAL as i64).min(ni)
         } else {
-            let cs_idx = python_iloc_idx(cur_start as isize, n);
+            let cs_idx = cur_start as usize;
             let is_win_start = cs_idx.saturating_sub(BACKTEST_CANDLES);
             let is_bars_roll = &all_bars[is_win_start..cs_idx];
             let (lb_roll, _) = optimiser(is_bars_roll, cfg, sig_fn);
@@ -1835,8 +1827,8 @@ pub fn walk_forward_collect(
         };
 
         let is_raw_start = cur_start - BACKTEST_CANDLES as i64;
-        let (is_s, is_e) = python_iloc_slice(is_raw_start, cur_start, n);
-        let (oos_s, oos_e) = python_iloc_slice(cur_start, cur_end, n);
+        let (is_s, is_e) = (is_raw_start as usize, cur_start as usize);
+        let (oos_s, oos_e) = (cur_start as usize, cur_end as usize);
         let is_bars_roll = &all_bars[is_s..is_e];
         let (lb_roll, _) = optimiser(is_bars_roll, cfg, sig_fn);
         if lb_roll.is_none() { break; }
@@ -1906,9 +1898,8 @@ fn run_robustness_tests(all_bars: &[Bar], best_lb: Option<usize>, best_rrr: Opti
         if let Some(r) = best_rrr { cfg_rb.tp_percentage = r as f64 * SL_PERCENTAGE; cfg_rb.use_tp = true; }
 
         let n = all_bars.len();
-        let oos_candles = cfg.oos_candles;
-        let oos_start = python_iloc_idx(n as isize - oos_candles as isize, n);
-        let is_start = python_iloc_idx(n as isize - oos_candles as isize - BACKTEST_CANDLES as isize, n);
+        let oos_start = test_start(n, cfg);
+        let is_start = oos_start - BACKTEST_CANDLES;
         let is_bars_view = &all_bars[is_start..oos_start];
         let oos_bars_view = &all_bars[oos_start..n];
 
@@ -2295,8 +2286,7 @@ fn walk_forward_regime(
 
     let n = all_bars.len();
     let ni = n as i64;
-    let oos_candles = cfg.oos_candles as i64;
-    let start_total: i64 = ni - oos_candles;
+    let start_total = test_start(n, cfg) as i64;
     let mut cur_start: i64 = start_total;
     let mut window_no = 1usize;
     let mut all_oos_rets: Vec<f64> = Vec::new();
@@ -2305,8 +2295,8 @@ fn walk_forward_regime(
     while cur_start < ni {
         let cur_end: i64 = (cur_start + WFO_TRIGGER_VAL as i64).min(ni);
         let is_raw_start = cur_start - BACKTEST_CANDLES as i64;
-        let (is_s, is_e) = python_iloc_slice(is_raw_start, cur_start, n);
-        let (oos_s, oos_e) = python_iloc_slice(cur_start, cur_end, n);
+        let (is_s, is_e) = (is_raw_start as usize, cur_start as usize);
+        let (oos_s, oos_e) = (cur_start as usize, cur_end as usize);
         if is_e <= is_s || oos_e <= oos_s { break; }
 
         let is_bars   = &all_bars[is_s..is_e];

@@ -20,8 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer also be recorded as hitting a level later in that bar.
 - `tests/test_fills_and_equity.py` covers each rule on hand-computed bars.
 - The Rust engine bundled with `mc_bar_permutation` has the same fixes.
-- These change results: any earlier number from a run with funding, or with a
-  stop or target, needs to be regenerated.
+- Walk-forward and baseline windows are placed correctly when the data is
+  shorter than `BACKTEST_CANDLES` plus the test span. The start index went
+  negative and counted from the end of the file, so on the bundled SOLUSDT file
+  some bars were tested twice and some windows had no training bars. Testing now
+  starts right after the first training window, with a printed note, and a file
+  too short for one training window is an error.
+- These change results: any earlier number from a run with funding, with a stop
+  or target, or on data shorter than the default windows needs to be regenerated.
 - DSR, PSR and MinTRL use per-observation Sharpe, with each trial computed from its own returns (#10).
 - ML5 uses causal expanding ranks; globally fitted detector tests now assert that leakage is detected (#11, #12).
 - Examples include real SOLUSDT OHLCV data and resolve it independently of the working directory (#16).

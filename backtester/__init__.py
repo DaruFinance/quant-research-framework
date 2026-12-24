@@ -2679,8 +2679,12 @@ def _classic_single_run_impl(df):
 
 
     N = len(df)
-    is_df  = df.iloc[N - OOS_CANDLES - BACKTEST_CANDLES : N - OOS_CANDLES].reset_index(drop=True)
-    oos_df = df.iloc[N - OOS_CANDLES : N].reset_index(drop=True)
+    test_start = _test_start(N)
+    if test_start > N - OOS_CANDLES:
+        print(f"Note: {N} bars are fewer than BACKTEST_CANDLES + OOS_CANDLES; "
+              f"testing on the {N - test_start} bars after the first training window.")
+    is_df  = df.iloc[test_start - BACKTEST_CANDLES : test_start].reset_index(drop=True)
+    oos_df = df.iloc[test_start : N].reset_index(drop=True)
 
     # ---------- RAW baseline (console-only) --------------------------------
     for tag, subset in [('IS-raw', is_df), ('OOS-raw', oos_df)]:
@@ -3170,6 +3174,18 @@ def _validate_wfo_window(n):
             raise ValueError("expanding WFO requires WFO_TRIGGER_VAL > 0")
 
 
+def _test_start(n):
+    """First bar of the test period: the last OOS_CANDLES bars, or everything
+    after the first training window when the data is shorter than that."""
+    if n <= BACKTEST_CANDLES:
+        raise ValueError(
+            f"not enough data: {n} bars, but the first training window alone "
+            f"needs {BACKTEST_CANDLES}; use a longer file or reduce "
+            "BACKTEST_CANDLES"
+        )
+    return max(n - OOS_CANDLES, BACKTEST_CANDLES)
+
+
 def _wfo_is_start(cur_start, first_is_start):
     """Return the IS left edge for the configured training-window mode."""
     if WFO_WINDOW_MODE == "expanding":
@@ -3211,7 +3227,7 @@ def _walk_forward_regime_path(df, met_is_baseline, eq_is_baseline, rb_scenarios)
     # OOS bar; the WFO test/train boundaries are NOT shifted by regime changes.
     if True:  # preserved for diff-minimisation against pre-#5 source
         n           = len(df)
-        start_total = n - OOS_CANDLES
+        start_total = _test_start(n)
         first_is_start = start_total - BACKTEST_CANDLES
         cur_start   = start_total
         window_no   = 1
@@ -3227,7 +3243,7 @@ def _walk_forward_regime_path(df, met_is_baseline, eq_is_baseline, rb_scenarios)
         # one-shot evaluate_filters on the very first IS window (identical to
         # the legacy behaviour, but anchored to the WFO IS window not a regime
         # stretch). This matters when FILTER_REGIMES / FILTER_DIRECTIONS is on.
-        is_start_init = max(0, first_is_start)
+        is_start_init = first_is_start
         is_df_init    = df.iloc[is_start_init:start_total].reset_index(drop=True)
         regimes_init  = regimes_full.iloc[is_start_init:start_total].reset_index(drop=True)
         initial_lbs, _ = optimize_regimes_sequential(is_df_init)
@@ -3332,7 +3348,7 @@ def _walk_forward_default_path(df, met_is_baseline, eq_is_baseline, rb_scenarios
     body unchanged from the pre-refactor branch."""
     # ===== 2.  WFO **without** regime segmentation =========================
     n           = len(df)
-    start_total = n - OOS_CANDLES
+    start_total = _test_start(n)
     first_is_start = start_total - BACKTEST_CANDLES
     cur_start   = start_total
     window_no   = 1
@@ -3493,8 +3509,9 @@ def _apply_news_injection_impl():
 
     df_mod = inject_news_candles(signals_cache['df'].copy())
     N      = len(df_mod)
-    is_df  = df_mod.iloc[N - OOS_CANDLES - BACKTEST_CANDLES : N - OOS_CANDLES].reset_index(drop=True)
-    oos_df = df_mod.iloc[N - OOS_CANDLES : N].reset_index(drop=True)
+    test_start = _test_start(N)
+    is_df  = df_mod.iloc[test_start - BACKTEST_CANDLES : test_start].reset_index(drop=True)
+    oos_df = df_mod.iloc[test_start : N].reset_index(drop=True)
 
     # === Classic optimisation path =======================================
     if signals_cache.get('mode') == 'classic':
@@ -3586,8 +3603,9 @@ def apply_combined_robustness(
 
     # split IS / OOS --------------------------------------------------------
     N      = len(df_work)
-    is_df  = df_work.iloc[N - BACKTEST_CANDLES - OOS_CANDLES : N - OOS_CANDLES].reset_index(drop=True)
-    oos_df = df_work.iloc[N - OOS_CANDLES : N].reset_index(drop=True)
+    test_start = _test_start(N)
+    is_df  = df_work.iloc[test_start - BACKTEST_CANDLES : test_start].reset_index(drop=True)
+    oos_df = df_work.iloc[test_start : N].reset_index(drop=True)
 
     # 2) fee / slippage shock ---------------------------------------------
     fee_old, slip_old = FEE_PCT, SLIPPAGE_PCT
@@ -3810,6 +3828,7 @@ def _main_impl():
     df = load_ohlc(CSV_FILE)
 
     df = age_dataset(df, AGE_DATASET)
+    _test_start(len(df))
 
     if USE_WFO:
         _validate_wfo_window(len(df))
