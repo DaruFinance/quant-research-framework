@@ -124,6 +124,7 @@ REGIME_LABELS: list[str] = ['Uptrend', 'Downtrend', 'Ranging']
 FEE_SHOCK              = False          # Multiply fees for stress testing.
 SLIPPAGE_SHOCK         = False          # True to apply slippage shock (5x slippage)
 NEWS_CANDLES_INJECTION = False          # Inject synthetic high-volatility candles.
+NEWS_INJECTION_SEED    = 42             # Same candles on every run.
 ENTRY_DRIFT            = False          # Shift entries one candle forward.
 INDICATOR_VARIANCE     = False          # Perturb selected lookback by +/- 1.
 
@@ -3149,7 +3150,7 @@ orchestrator.register(
 )
 
 
-def inject_news_candles(df: pd.DataFrame, seed: int | None = None) -> pd.DataFrame:
+def inject_news_candles(df: pd.DataFrame, seed: int | None = NEWS_INJECTION_SEED) -> pd.DataFrame:
     """Return **new** DataFrame where every 5001000 bars a burst of 12 candles
     gets oversized wicks (25 average true range of the previous 100 bars).
     Open/Close stay unchanged; only High/Low are stretched.
