@@ -232,7 +232,11 @@ implementation for panel research.
 ### Realism Controls
 - Configurable **fees** and **slippage** on entry/exit
 - Optional **funding fees** for crypto at scheduled UTC times
-- Optional **stop-loss / take-profit** with intrabar checks (high/low)
+- Optional **stop-loss / take-profit** with intrabar checks (high/low).
+  Orders at a bar's open are executed first, then the levels are checked on
+  the position held for the rest of that bar, its entry bar included. If the
+  bar opens beyond the stop the fill is the open; a target passed at the open
+  fills at the target. If both levels fall inside one bar the stop is taken.
 - **Forex mode** (`FOREX_MODE`): pip-based risk units (auto-detects JPY
   pip size), no funding fees, R-denominated PnL. Off by default.
 - **Session mode** (`TRADE_SESSIONS`): restricts trading to a NY-time

@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Funding is charged once. It was taken from the running equity when due and
+  again inside the trade's net PnL, so reported ROI and drawdown were too low
+  whenever a position paid funding (#27). Trade ledgers were already correct.
+- A stop fills at the bar's open when the bar opens beyond it. It used to fill
+  at the stop price, which was no longer available. Forex mode still books
+  exactly -1R for a stopped trade.
+- Stop-loss and take-profit levels are checked on the entry bar.
+- A position closed at a bar's open, for example by the holding limit, can no
+  longer also be recorded as hitting a level later in that bar.
+- `tests/test_fills_and_equity.py` covers each rule on hand-computed bars.
+- The Rust engine bundled with `mc_bar_permutation` has the same fixes.
+- These change results: any earlier number from a run with funding, or with a
+  stop or target, needs to be regenerated.
 - DSR, PSR and MinTRL use per-observation Sharpe, with each trial computed from its own returns (#10).
 - ML5 uses causal expanding ranks; globally fitted detector tests now assert that leakage is detected (#11, #12).
 - Examples include real SOLUSDT OHLCV data and resolve it independently of the working directory (#16).

@@ -770,10 +770,10 @@ fn backtest_core(bars: &[Bar], sig: &[i8], cfg: &Config, use_sl: bool) -> (Vec<T
         if cfg.use_sessions && !in_session[idx] { continue; }
 
         if open_pos != 0 && funding_mask[idx] {
+            // Accrued here, charged once: it is part of the trade's net PnL,
+            // which is what moves equity when the position closes.
             let fee_f = qty * bars[idx].open * funding_rate;
             funding_acc += fee_f;
-            let last = equity_list.len() - 1;
-            equity_list[last] -= fee_f;
         }
         let mut code = sig[idx];
 
@@ -805,62 +805,6 @@ fn backtest_core(bars: &[Bar], sig: &[i8], cfg: &Config, use_sl: bool) -> (Vec<T
             }
         }
         let price_open = bars[idx].open;
-
-        // SL/TP check, additive in forex (sl_perc/tp_perc are pre-converted
-        // to pip-distance fractions when use_forex), multiplicative in crypto.
-        // Skipped on session-end bars (Python's `not end_bar_flag`): the
-        // force-close above already exits the position there.
-        if open_pos != 0 && code != 1 && code != 3 && !end_bar_flag {
-            let (sl_pr, tp_pr) = if cfg.use_forex {
-                let sl = if open_pos == 1 { entry_price - sl_perc } else { entry_price + sl_perc };
-                let tp = if open_pos == 1 { entry_price + tp_perc } else { entry_price - tp_perc };
-                (sl, tp)
-            } else {
-                let sl = if open_pos == 1 { entry_price * (1.0 - sl_perc/100.0) }
-                         else { entry_price * (1.0 + sl_perc/100.0) };
-                let tp = if open_pos == 1 { entry_price * (1.0 + tp_perc/100.0) }
-                         else { entry_price * (1.0 - tp_perc/100.0) };
-                (sl, tp)
-            };
-            let hit_sl = if open_pos == 1 { bars[idx].low <= sl_pr } else { bars[idx].high >= sl_pr };
-            let mut hit_tp = if open_pos == 1 { bars[idx].high >= tp_pr } else { bars[idx].low <= tp_pr };
-            if hit_sl && hit_tp { hit_tp = false; }
-            let is_sl_hit = if use_sl && hit_sl { Some(true) }
-                            else if cfg.use_tp && hit_tp { Some(false) }
-                            else { None };
-            if let Some(sl_hit) = is_sl_hit {
-                let raw_exit = if sl_hit { sl_pr } else { tp_pr };
-                let exit_price = if open_pos == 1 { raw_exit * (1.0 - slip) }
-                                 else { raw_exit * (1.0 + slip) };
-                let fee_exit = qty * exit_price * fee_rate;
-                // For intrabar SL/TP hits in forex mode Python hard-codes
-                // pnl to -1 (SL) or +RRR (TP) in R-units rather than running
-                // the trade_res formula on the slippage-adjusted exit price.
-                // Match that exactly, otherwise Rust's formula-based exit
-                // accumulates a small slippage-floor bias across many trades.
-                let pnl = if cfg.use_forex {
-                    let r_unit = if sl_hit { -1.0 } else { rrr_fx };
-                    r_unit * position_size - (fee_entry + fee_exit)
-                } else {
-                    pnl_for(open_pos, entry_price, exit_price, qty, fee_entry, fee_exit, funding_acc)
-                };
-                // cost decomposition (capture funding before reset).
-                let (fee_v, slip_v, fund_v, gross_v) = decompose_costs(
-                    open_pos, entry_price, exit_price, qty,
-                    fee_entry, fee_exit, funding_acc, slip,
-                    cfg.use_forex, pnl);
-                funding_acc = 0.0;
-                let tgid = trades.len() as u64;
-                trades.push(Trade { side: open_pos, entry_idx: ent_bar, exit_idx: idx as i32,
-                    entry_price, exit_price, qty, pnl, leg_id: 0, trade_group_id: tgid,
-                    fee: fee_v, slippage: slip_v, funding: fund_v,
-                    gross_pnl: gross_v, net_pnl: pnl });
-                let last_eq = *equity_list.last().unwrap();
-                equity_list.push(last_eq + pnl);
-                open_pos = 0;
-                continue;
-            }
-        }
 
         if code == 1 {
             if open_pos == -1 {
@@ -950,6 +894,69 @@ fn backtest_core(bars: &[Bar], sig: &[i8], cfg: &Config, use_sl: bool) -> (Vec<T
             let last_eq = *equity_list.last().unwrap();
             equity_list.push(last_eq + pnl);
             open_pos = 0;
+        }
+
+        // SL/TP check, additive in forex (sl_perc/tp_perc are pre-converted
+        // to pip-distance fractions when use_forex), multiplicative in crypto.
+        // Runs after the orders at this bar's open, on whatever position is
+        // then held, so a position opened on this bar is protected from its
+        // first bar and one closed at the open cannot also hit a level later
+        // in the same bar.
+        if open_pos != 0 {
+            let (sl_pr, tp_pr) = if cfg.use_forex {
+                let sl = if open_pos == 1 { entry_price - sl_perc } else { entry_price + sl_perc };
+                let tp = if open_pos == 1 { entry_price + tp_perc } else { entry_price - tp_perc };
+                (sl, tp)
+            } else {
+                let sl = if open_pos == 1 { entry_price * (1.0 - sl_perc/100.0) }
+                         else { entry_price * (1.0 + sl_perc/100.0) };
+                let tp = if open_pos == 1 { entry_price * (1.0 + tp_perc/100.0) }
+                         else { entry_price * (1.0 - tp_perc/100.0) };
+                (sl, tp)
+            };
+            let hit_sl = if open_pos == 1 { bars[idx].low <= sl_pr } else { bars[idx].high >= sl_pr };
+            let mut hit_tp = if open_pos == 1 { bars[idx].high >= tp_pr } else { bars[idx].low <= tp_pr };
+            if hit_sl && hit_tp { hit_tp = false; }
+            let is_sl_hit = if use_sl && hit_sl { Some(true) }
+                            else if cfg.use_tp && hit_tp { Some(false) }
+                            else { None };
+            if let Some(sl_hit) = is_sl_hit {
+                // The bar opened beyond the stop: the stop price was never
+                // available, so the fill is the open. A target passed at the
+                // open still fills at the target, the conservative side.
+                let raw_exit = if !sl_hit { tp_pr }
+                               else if ent_bar == idx as i32 { sl_pr }
+                               else if open_pos == 1 { sl_pr.min(price_open) }
+                               else { sl_pr.max(price_open) };
+                let exit_price = if open_pos == 1 { raw_exit * (1.0 - slip) }
+                                 else { raw_exit * (1.0 + slip) };
+                let fee_exit = qty * exit_price * fee_rate;
+                // For intrabar SL/TP hits in forex mode Python hard-codes
+                // pnl to -1 (SL) or +RRR (TP) in R-units rather than running
+                // the trade_res formula on the slippage-adjusted exit price.
+                // Match that exactly, otherwise Rust's formula-based exit
+                // accumulates a small slippage-floor bias across many trades.
+                let pnl = if cfg.use_forex {
+                    let r_unit = if sl_hit { -1.0 } else { rrr_fx };
+                    r_unit * position_size - (fee_entry + fee_exit)
+                } else {
+                    pnl_for(open_pos, entry_price, exit_price, qty, fee_entry, fee_exit, funding_acc)
+                };
+                // cost decomposition (capture funding before reset).
+                let (fee_v, slip_v, fund_v, gross_v) = decompose_costs(
+                    open_pos, entry_price, exit_price, qty,
+                    fee_entry, fee_exit, funding_acc, slip,
+                    cfg.use_forex, pnl);
+                funding_acc = 0.0;
+                let tgid = trades.len() as u64;
+                trades.push(Trade { side: open_pos, entry_idx: ent_bar, exit_idx: idx as i32,
+                    entry_price, exit_price, qty, pnl, leg_id: 0, trade_group_id: tgid,
+                    fee: fee_v, slippage: slip_v, funding: fund_v,
+                    gross_pnl: gross_v, net_pnl: pnl });
+                let last_eq = *equity_list.last().unwrap();
+                equity_list.push(last_eq + pnl);
+                open_pos = 0;
+            }
         }
     }
 

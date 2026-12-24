@@ -1446,10 +1446,9 @@ def _backtest_numba_core(o, h, l, c, sig,
     for idx in session_idxs:
         # 1 funding every 8 h (crypto)
         if open_pos != 0 and funding_mask[idx]:
-            fee_f = qty * o[idx] * funding_rate
-            funding_acc += fee_f
-            if not use_forex:
-                equity_list[-1] = equity_list[-1] - fee_f
+            # accrued here, charged once: it is part of the trade's net PnL,
+            # which is what moves equity when the position closes.
+            funding_acc += qty * o[idx] * funding_rate
 
         code   = sig[idx]
 
@@ -1477,80 +1476,6 @@ def _backtest_numba_core(o, h, l, c, sig,
             code = 0                                    # block new entry
 
         price_open = o[idx]
-
-        # ---------- intrabar SL / TP check ----------------------------------
-        if open_pos != 0 and code not in (1, 3) and not end_bar_flag:
-            if use_forex:
-                sl_pr = entry_price - sl_perc if open_pos==1 else entry_price + sl_perc
-                tp_pr = entry_price + tp_perc if open_pos==1 else entry_price - tp_perc
-            else:
-                sl_pr = entry_price * (1 - sl_perc/100) if open_pos==1 else entry_price * (1 + sl_perc/100)
-                tp_pr = entry_price * (1 + tp_perc/100) if open_pos==1 else entry_price * (1 - tp_perc/100)
-
-            hit_sl = (l[idx] <= sl_pr) if open_pos==1 else (h[idx] >= sl_pr)
-            hit_tp = (h[idx] >= tp_pr) if open_pos==1 else (l[idx] <= tp_pr)
-            if hit_sl and hit_tp:          # mutually exclusive
-                hit_tp = False
-
-            is_sl_hit = None
-            if use_sl and hit_sl:
-                is_sl_hit = True
-            elif use_tp and hit_tp:
-                is_sl_hit = False
-
-            if is_sl_hit is not None:
-                raw_exit   = sl_pr if is_sl_hit else tp_pr
-                exit_price = raw_exit * (1 - slip) if open_pos==1 else raw_exit * (1 + slip)
-                fee_exit   = qty * exit_price * fee_rate
-
-                # ----- PNL --------------------------------------------------
-                if use_forex:
-                    if is_sl_hit:
-                        pnl = -position_size_fx - (fee_entry + fee_exit)
-                    else:
-                        RRR = tp_perc / sl_perc
-                        pnl = position_size_fx * RRR - (fee_entry + fee_exit)
-                elif clamp_results and sl_perc > 0.0:
-                    pnl = _clamp_crypto_pnl(open_pos, entry_price, exit_price, qty,
-                                             sl_perc, tp_perc,
-                                             fee_entry, fee_exit, funding_acc)
-                else:
-                    pnl = qty * ((exit_price - entry_price) if open_pos==1 else (entry_price - exit_price)) \
-                          - (fee_entry + fee_exit + funding_acc)
-                # cost decomposition BEFORE funding_acc reset so
-                # the helper sees the funding actually paid on this leg.
-                fee_v, slip_v, fund_v, gross_v = _decompose_costs(
-                    open_pos, entry_price, exit_price, qty,
-                    fee_entry, fee_exit, funding_acc, slip,
-                    use_forex, pnl)
-                if not use_forex:
-                    funding_acc = 0.0
-
-                # save trade
-                trades_side.append(open_pos)
-                trades_ent.append(ent_bar)
-                trades_exit.append(idx)
-                trades_ep.append(entry_price)
-                trades_xp.append(exit_price)
-                trades_qty.append(qty)
-                trades_pnl.append(pnl)
-                trades_leg_id.append(0)
-                trades_tgid.append(len(trades_tgid))
-                trades_fee.append(fee_v)
-                trades_slip.append(slip_v)
-                trades_funding.append(fund_v)
-                trades_gross.append(gross_v)
-                trades_net.append(pnl)
-
-                if use_forex:
-                    # equity as fraction of risk
-                    pass
-                else:
-                    equity_list.append(equity_list[-1] + pnl)
-
-                # flat
-                open_pos = 0
-                continue
 
         # ------------- signaldriven entry & exit at bar OPEN ---------------
         if code == 1:                       # go long
@@ -1743,6 +1668,88 @@ def _backtest_numba_core(o, h, l, c, sig,
             if not use_forex:
                 equity_list.append(equity_list[-1] + pnl)
             open_pos = 0
+
+        # ---------- intrabar SL / TP check ----------------------------------
+        # Runs after the orders at this bar's open, on whatever position is
+        # then held, so a position opened on this bar is protected from its
+        # first bar and one closed at the open cannot also hit a level later
+        # in the same bar.
+        if open_pos != 0:
+            if use_forex:
+                sl_pr = entry_price - sl_perc if open_pos==1 else entry_price + sl_perc
+                tp_pr = entry_price + tp_perc if open_pos==1 else entry_price - tp_perc
+            else:
+                sl_pr = entry_price * (1 - sl_perc/100) if open_pos==1 else entry_price * (1 + sl_perc/100)
+                tp_pr = entry_price * (1 + tp_perc/100) if open_pos==1 else entry_price * (1 - tp_perc/100)
+
+            hit_sl = (l[idx] <= sl_pr) if open_pos==1 else (h[idx] >= sl_pr)
+            hit_tp = (h[idx] >= tp_pr) if open_pos==1 else (l[idx] <= tp_pr)
+            if hit_sl and hit_tp:          # mutually exclusive
+                hit_tp = False
+
+            is_sl_hit = None
+            if use_sl and hit_sl:
+                is_sl_hit = True
+            elif use_tp and hit_tp:
+                is_sl_hit = False
+
+            if is_sl_hit is not None:
+                raw_exit   = sl_pr if is_sl_hit else tp_pr
+                # The bar opened beyond the stop: the stop price was never
+                # available, so the fill is the open. A target passed at the
+                # open still fills at the target, the conservative side.
+                if is_sl_hit and ent_bar != idx:
+                    raw_exit = min(sl_pr, price_open) if open_pos==1 else max(sl_pr, price_open)
+                exit_price = raw_exit * (1 - slip) if open_pos==1 else raw_exit * (1 + slip)
+                fee_exit   = qty * exit_price * fee_rate
+
+                # ----- PNL --------------------------------------------------
+                if use_forex:
+                    if is_sl_hit:
+                        pnl = -position_size_fx - (fee_entry + fee_exit)
+                    else:
+                        RRR = tp_perc / sl_perc
+                        pnl = position_size_fx * RRR - (fee_entry + fee_exit)
+                elif clamp_results and sl_perc > 0.0:
+                    pnl = _clamp_crypto_pnl(open_pos, entry_price, exit_price, qty,
+                                             sl_perc, tp_perc,
+                                             fee_entry, fee_exit, funding_acc)
+                else:
+                    pnl = qty * ((exit_price - entry_price) if open_pos==1 else (entry_price - exit_price)) \
+                          - (fee_entry + fee_exit + funding_acc)
+                # cost decomposition BEFORE funding_acc reset so
+                # the helper sees the funding actually paid on this leg.
+                fee_v, slip_v, fund_v, gross_v = _decompose_costs(
+                    open_pos, entry_price, exit_price, qty,
+                    fee_entry, fee_exit, funding_acc, slip,
+                    use_forex, pnl)
+                if not use_forex:
+                    funding_acc = 0.0
+
+                # save trade
+                trades_side.append(open_pos)
+                trades_ent.append(ent_bar)
+                trades_exit.append(idx)
+                trades_ep.append(entry_price)
+                trades_xp.append(exit_price)
+                trades_qty.append(qty)
+                trades_pnl.append(pnl)
+                trades_leg_id.append(0)
+                trades_tgid.append(len(trades_tgid))
+                trades_fee.append(fee_v)
+                trades_slip.append(slip_v)
+                trades_funding.append(fund_v)
+                trades_gross.append(gross_v)
+                trades_net.append(pnl)
+
+                if use_forex:
+                    # equity as fraction of risk
+                    pass
+                else:
+                    equity_list.append(equity_list[-1] + pnl)
+
+                # flat
+                open_pos = 0
 
     # ------------ forceclose any open trade on the last bar ----------------
     if open_pos != 0:
