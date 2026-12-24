@@ -809,8 +809,8 @@ fn backtest_core(bars: &[Bar], sig: &[i8], cfg: &Config, targets: Option<&[f64]>
     let mut trades: Vec<Trade> = Vec::new();
     let mut equity_list: Vec<f64> = vec![cfg.account_size];
 
-    let open = |side: i8, idx: usize| -> Position {
-        let price = fill(bars[idx].open, side as f64);
+    let open = |side: i8, idx: usize, price: f64| -> Position {
+        let price = fill(price, side as f64);
         let (qty, fee) = if cfg.use_forex {
             // A move of the stop distance is worth one unit of risk.
             let qty = position_size / stop;
@@ -875,7 +875,7 @@ fn backtest_core(bars: &[Bar], sig: &[i8], cfg: &Config, targets: Option<&[f64]>
         // 2 = exit long, 4 = exit short.
         let (closes, opens) = match code { 1 => (-1, 1), 3 => (1, -1), 2 => (1, 0), 4 => (-1, 0), _ => (0, 0) };
         if let Some(p) = position.take_if(|p| p.side == closes) { close(p, idx, price_open); }
-        if opens != 0 && position.is_none() { position = Some(open(opens, idx)); }
+        if opens != 0 && position.is_none() { position = Some(open(opens, idx, price_open)); }
 
         // SL/TP check. Runs after the orders at this bar's open, on whatever
         // position is then held, so a position opened on this bar is
