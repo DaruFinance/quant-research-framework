@@ -212,9 +212,12 @@ See [`examples/README.md`](examples/README.md) for the full contract and `exampl
   `backtest_candles` remains the initial IS length. The engine rejects expanding
   runs whose data cannot hold the initial IS plus the OOS span.
 - Aggregated WFO performance curve + replication checks
-- **WFO + regime segmentation**: WFO walks its standard cadence; the
-  per-regime LB just rotates inside each window, fixed in v0.2.0 (was
-  previously re-anchoring the IS window on every regime change).
+- **Target search**: with `OPTIMIZE_RRR` on, every lookback is backtested with
+  targets of 1, 2 and 3 times the stop (1 to 5 in regime mode), costs
+  included, and the best net result is kept. A window trades the target found
+  in its own training bars.
+- **WFO + regime segmentation**: windows keep their usual cadence; inside a
+  window each bar uses the lookback of its regime.
 
 ### Optimization metric
 
@@ -239,14 +242,19 @@ implementation for panel research.
   the position held for the rest of that bar, its entry bar included. If the
   bar opens beyond the stop the fill is the open; a target passed at the open
   fills at the target. If both levels fall inside one bar the stop is taken.
-- **Forex mode** (`FOREX_MODE`): pip-based risk units (auto-detects JPY
-  pip size), no funding fees, R-denominated PnL. Off by default.
+- **Forex mode** (`FOREX_MODE`): the stop, target
+  and slippage are distances in pips, results are in R (one R is the loss at
+  the stop distance), and there is no funding. The defaults are a 30-pip stop
+  and a 90-pip target. Fees stay a percentage of the position, 0.02 % per side
+  by default; set them to your broker's cost. Change the distances
+  with `FOREX_SL_PIPS` and `FOREX_TP_PIPS`, or in code with
+  `Config(forex_sl_pips=..., forex_tp_pips=...).with_forex()`. The pip size is
+  0.01 for JPY files and 0.0001 otherwise. Off by default.
 - **Session mode** (`TRADE_SESSIONS`): restricts trading to a NY-time
   window (`SESSION_START`, `SESSION_END`); positions are force-closed on
   the last in-session bar of each day.
-- **Second OOS split** (`USE_OOS2`): doubles the OOS window so the
-  framework can score the strategy on two contiguous OOS blocks
-  (OOS1 + OOS2) for an extra layer of out-of-sample evidence.
+- **Second OOS split** (`USE_OOS2`): doubles the test period, reports its two
+  halves (OOS1, OOS2) separately and runs the stress tests on OOS1.
 
 ### Regime segmentation
 - 3-regime EMA-based detector by default (Uptrend / Downtrend / Ranging)
@@ -254,7 +262,9 @@ implementation for panel research.
   `detect_regimes(df) -> pd.Series` to plug in any analytic or ML-based
   detector. See [`examples/regime_custom/`](examples/regime_custom) for
   three demos (vol2, vol4, ml5).
-- Per-regime LB optimisation, OOS LB rotation, optional regime/direction
+- Each bar trades your strategy at the lookback chosen for its regime, and
+  each trade keeps the target of the regime it was opened in; both are chosen
+  on training bars. Optional regime/direction
   filters (`FILTER_REGIMES`, `FILTER_DIRECTIONS`).
 
 ### ML-driven strategies

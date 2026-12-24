@@ -13,8 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again inside the trade's net PnL, so reported ROI and drawdown were too low
   whenever a position paid funding (#27). Trade ledgers were already correct.
 - A stop fills at the bar's open when the bar opens beyond it. It used to fill
-  at the stop price, which was no longer available. Forex mode still books
-  exactly -1R for a stopped trade.
+  at the stop price, which was no longer available.
 - Stop-loss and take-profit levels are checked on the entry bar.
 - A position closed at a bar's open, for example by the holding limit, can no
   longer also be recorded as hitting a level later in that bar.
@@ -26,6 +25,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   some bars were tested twice and some windows had no training bars. Testing now
   starts right after the first training window, with a printed note, and a file
   too short for one training window is an error.
+- The target search backtests every multiple with all costs and keeps the best
+  net result. It used to pick a multiple from frictionless probe trades.
+- Walk-forward windows trade, stress and size themselves with the target found
+  in their own training bars. They used to fall back to the configured target.
+- Forex mode: slippage is a distance in pips; it used to be applied as a
+  fraction of the price. The quantity is one risk unit per stop distance, so a
+  stop the bar gaps past books its real loss, a signal exit is not capped, and
+  fees are a percentage of the position. `CLAMP_RESULTS` still caps results on
+  request, now in both modes.
+- Forex mode's default stop and target are 30 and 90 pips
+  (`FOREX_SL_PIPS`, `FOREX_TP_PIPS`). The 1 % default used to turn into a stop
+  of 1 pip. `with_forex` can be repeated and undone, and rejects a percentage stop.
+- A bar that touches the level of a disabled stop no longer blocks the target.
+- Regime mode trades the user's strategy instead of a built-in EMA crossover,
+  and each trade keeps the target chosen in training for the regime it was
+  opened in.
+- `USE_OOS2` stress tests run on the first half of the test period, the bars
+  their OOS1 label names; the drawdown of each half counts a loss on its first trade.
+- A trade-count window with too few trades left runs to the end of the data
+  instead of ending at the last trade.
+- The overfitting report computes PBO from the per-bar equity of every lookback
+  and target of the baseline search. It used to skip PBO.
+- `FILTER_REGIMES` and `FILTER_DIRECTIONS` block entries again, and take what
+  they block from training trades only.
+- The regime search respects the drawdown limit and skips regimes that do not
+  occur in training.
+- The news stress test is seeded (`NEWS_INJECTION_SEED`).
+- `mc_bar_permutation` bundles the current Rust engine and reads its forex
+  distances in pips.
 - These change results: any earlier number from a run with funding, with a stop
   or target, or on data shorter than the default windows needs to be regenerated.
 - DSR, PSR and MinTRL use per-observation Sharpe, with each trial computed from its own returns (#10).
@@ -34,6 +62,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The downloader supports optional volume and validates timestamp units and resumed-file schemas (#17).
 - Ledger writes use run-scoped locks and configurable paths, with separate batch outputs (#18).
 - Source-install instructions replace the unpublished package badge; metric totals and version claims have consistency checks (#13, #14, #15).
+
+### Removed
+
+- `LEGACY_SIDE_BUG` / `Config.legacy_side_bug`. It only affected the replaced
+  target probe.
 
 ## [0.7.6] - 2026-07-31
 
