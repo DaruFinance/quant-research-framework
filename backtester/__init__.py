@@ -39,7 +39,7 @@ CSV_FILE            = os.environ.get("BT_CSV", "data/your_ohlc.csv") # <-- put y
 
 ACCOUNT_SIZE        = 100_000.0      # total account equity in USD
 RISK_AMOUNT         = 2_500.0       # dollars you are willing to lose per trade
-SLIPPAGE_PCT        = 0.03           # slippage % per order (entry and exit)
+SLIPPAGE_PCT        = 0.03           # slippage per order: % of price, or pips in forex mode
 FEE_PCT             = 0.02         # commission % per order (entry and exit)
 FUNDING_FEE         = 0.01         # funding fee % charged at 00:00,08:00,16:00 UTC (crypto only)
 
@@ -1301,6 +1301,15 @@ def _five_segment_sums(vec):
 
 
 @njit(cache=True)
+def _fill(price, direction, slip, use_forex):
+    """Price of an order after slippage; direction is 1 to buy, -1 to sell.
+    `slip` is a price distance in forex mode and a fraction of price otherwise."""
+    if use_forex:
+        return price + direction * slip
+    return price * (1 + direction * slip)
+
+
+@njit(cache=True)
 def _decompose_costs(side_val, entry_price, exit_price, qty,
                      fee_entry, fee_exit, funding_acc, slip,
                      use_forex, pnl):
@@ -1472,7 +1481,7 @@ def _backtest_numba_core(o, h, l, c, sig,
         if code == 1:                       # go long
             # 1a) close short
             if open_pos == -1:
-                exit_price = price_open * (1 + slip)
+                exit_price = _fill(price_open, 1, slip, use_forex)
                 fee_exit   = qty * exit_price * fee_rate
                 if use_forex:
                     price_move      = entry_price - exit_price
@@ -1518,7 +1527,7 @@ def _backtest_numba_core(o, h, l, c, sig,
             # 1b) open long
             if open_pos == 0:
                 fee_entry = position_size * fee_rate
-                entry_price = price_open * (1 + slip)
+                entry_price = _fill(price_open, 1, slip, use_forex)
                 qty         = position_size / entry_price
                 open_pos    = 1
                 ent_bar     = idx
@@ -1526,7 +1535,7 @@ def _backtest_numba_core(o, h, l, c, sig,
 
         elif code == 3:                   # go short (mirror)
             if open_pos == 1:
-                exit_price = price_open * (1 - slip)
+                exit_price = _fill(price_open, -1, slip, use_forex)
                 fee_exit   = qty * exit_price * fee_rate
                 if use_forex:
                     price_move      = exit_price - entry_price
@@ -1570,14 +1579,14 @@ def _backtest_numba_core(o, h, l, c, sig,
 
             if open_pos == 0:
                 fee_entry = position_size * fee_rate
-                entry_price = price_open * (1 - slip)
+                entry_price = _fill(price_open, -1, slip, use_forex)
                 qty         = position_size / entry_price
                 open_pos    = -1
                 ent_bar     = idx
                 tp_perc     = tp_by_bar[idx]
 
         elif code == 2 and open_pos == 1:  # long  close
-            exit_price = price_open * (1 - slip)
+            exit_price = _fill(price_open, -1, slip, use_forex)
             fee_exit   = qty * exit_price * fee_rate
             if use_forex:
                 price_move      = exit_price - entry_price
@@ -1620,7 +1629,7 @@ def _backtest_numba_core(o, h, l, c, sig,
             open_pos = 0
 
         elif code == 4 and open_pos == -1: # short  close
-            exit_price = price_open * (1 + slip)
+            exit_price = _fill(price_open, 1, slip, use_forex)
             fee_exit   = qty * exit_price * fee_rate
             if use_forex:
                 price_move      = entry_price - exit_price
@@ -1692,7 +1701,7 @@ def _backtest_numba_core(o, h, l, c, sig,
                 # open still fills at the target, the conservative side.
                 if is_sl_hit and ent_bar != idx:
                     raw_exit = min(sl_pr, price_open) if open_pos==1 else max(sl_pr, price_open)
-                exit_price = raw_exit * (1 - slip) if open_pos==1 else raw_exit * (1 + slip)
+                exit_price = _fill(raw_exit, -open_pos, slip, use_forex)
                 fee_exit   = qty * exit_price * fee_rate
 
                 # ----- PNL --------------------------------------------------
@@ -1746,7 +1755,7 @@ def _backtest_numba_core(o, h, l, c, sig,
     # ------------ forceclose any open trade on the last bar ----------------
     if open_pos != 0:
         price_last = o[-1]
-        exit_price = price_last * (1 - slip) if open_pos==1 else price_last * (1 + slip)
+        exit_price = _fill(price_last, -open_pos, slip, use_forex)
         fee_exit   = qty * exit_price * fee_rate
         if use_forex:
             price_move      = (exit_price - entry_price) if open_pos==1 else (entry_price - exit_price)
