@@ -249,13 +249,16 @@ def test_trade_count_windows_end_only_when_the_count_is_reached(monkeypatch, tmp
                     wfo_trigger_mode="trades", wfo_trigger_val=25)
     seen = _windows(monkeypatch, tmp_path, df, **settings)
     assert [i for _, test in seen for i in test] == list(range(10_000, 16_000))
-    counts = []
+    assert len(seen) > 3
     for _, test in seen:
         part = df.iloc[test].reset_index(drop=True)
         dfi = bt.compute_indicators(part, 50)
         sig = bt.parse_signals(bt.create_raw_signals(dfi, 50), dfi["time"])
         with bt.with_config(bt.Config(**settings)):   # the settings of the walk
-            counts.append(len(bt.backtest(dfi, sig)[0]))
-    assert len(counts) > 2
-    assert all(c == 25 for c in counts[:-1])
-    assert counts[-1] <= 25
+            trades = bt.backtest(dfi, sig)[0]
+        # The 25th trade closes on the window's last bar. A reversal there may
+        # also open one more position.
+        if test[-1] < len(df) - 1:
+            assert trades[24][2] == len(part) - 1
+        else:
+            assert len(trades) <= 26
