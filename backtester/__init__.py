@@ -98,16 +98,12 @@ MASK_EXITS = False        # confluence filter: when False (default), the
 # Forex mode: when True, use pip-based risk units.
 FOREX_MODE = False        # Convert percentage distances to pip distances.
 
-CLAMP_RESULTS = False     # Conceptual gap-handling for the crypto path. When
-                          # True, every realized trade's pnl-before-costs is
-                          # clipped to [-1R, +RRR*R] (R = entry_price *
-                          # sl_percentage / 100). This mirrors the R-unit
-                          # clamping that forex mode applies unconditionally,
-                          # so a bar that gaps through SL/TP cannot record a
-                          # loss larger than 1R or a gain larger than the
-                          # configured RRR. No effect when FOREX_MODE is True
-                          # (forex already clamps on every exit) or when
-                          # SL_PERCENTAGE is 0.
+CLAMP_RESULTS = False     # When True, every realized trade's pnl-before-costs is
+                          # clipped to [-1R, +RRR*R], R being the stop distance
+                          # times the quantity, so a bar that gaps through the
+                          # stop cannot record a loss larger than 1R. The clip
+                          # hides real gap losses; no effect when SL_PERCENTAGE
+                          # is 0.
 
 FILTER_REGIMES     = False      # works only when USE_REGIME_SEG == True
 FILTER_DIRECTIONS  = False      # blocks long / short based on IS stats
@@ -302,9 +298,7 @@ class Config:
     forex_mode: bool = False
     pip_size: float = 0.0001
 
-    # Clamp realized pnl-before-costs to [-1R, +RRR*R] in the crypto path.
-    # Conceptual fill model for gap-prone instruments; no-op in forex mode
-    # (forex already clamps on every exit).
+    # Clamp realized pnl-before-costs to [-1R, +RRR*R].
     clamp_results: bool = False
 
     # Regime / filters
@@ -1310,6 +1304,16 @@ def _fill(price, direction, slip, use_forex):
 
 
 @njit(cache=True)
+def _open_size(entry_price, position_size, sl_perc, fee_rate, use_forex):
+    """(quantity, entry fee) of a new position. Forex mode sizes it so that a
+    move of the stop distance is worth `position_size` (1 R)."""
+    if use_forex:
+        qty = position_size / sl_perc
+        return qty, qty * entry_price * fee_rate
+    return position_size / entry_price, position_size * fee_rate
+
+
+@njit(cache=True)
 def _decompose_costs(side_val, entry_price, exit_price, qty,
                      fee_entry, fee_exit, funding_acc, slip,
                      use_forex, pnl):
@@ -1318,23 +1322,20 @@ def _decompose_costs(side_val, entry_price, exit_price, qty,
     Returns (fee, slippage, funding, gross_pnl) such that:
         gross_pnl - fee - slippage - funding == pnl   (to fp tolerance)
 
-    Crypto (use_forex=False):
         fee       = fee_entry + fee_exit
         slippage  = qty * slip * (raw_entry + raw_exit)
                     with raw_* recovered via the inverse slippage adjust:
                       raw_entry = entry_price / (1 + slip)  for long entry
                       raw_exit  = exit_price  / (1 - slip)  for long exit
-                      (mirror for short)
+                      (mirror for short); in forex mode slip is a price
+                      distance, so slippage = 2 * qty * slip
         funding   = funding_acc (caller resets to 0 after this returns)
         gross_pnl = pnl + fee + slippage + funding (identity check)
-
-    Forex (use_forex=True):
-        R-unit pnl already folds slippage and funding into trade_res;
-        we surface slippage = funding = 0 and gross_pnl = pnl + fee.
     """
     fee_total = fee_entry + fee_exit
     if use_forex:
-        return fee_total, 0.0, 0.0, pnl + fee_total
+        slippage = 2.0 * qty * slip
+        return fee_total, slippage, funding_acc, pnl + fee_total + slippage + funding_acc
     if side_val == 1:
         raw_entry = entry_price / (1.0 + slip)
         raw_exit  = exit_price  / (1.0 - slip)
@@ -1348,23 +1349,16 @@ def _decompose_costs(side_val, entry_price, exit_price, qty,
 
 
 @njit(cache=True)
-def _clamp_crypto_pnl(side_val, entry_price, exit_price, qty,
-                      sl_perc, tp_perc,
-                      fee_entry, fee_exit, funding_acc):
-    """Crypto-path R-unit clamp. Returns net pnl with pnl-before-costs
-    clipped to [-1R, +RRR*R] where R = entry_price * sl_perc/100. Mirrors
-    the forex closure's trade_res clip so gap-prone instruments cannot
-    exceed the configured R bounds. Caller must guarantee sl_perc > 0.
-    """
-    direction = (exit_price - entry_price) if side_val == 1 else (entry_price - exit_price)
-    r_size = entry_price * (sl_perc / 100.0)
-    rrr = tp_perc / sl_perc
-    r_value = (qty * direction) / (qty * r_size)
-    if r_value < -1.0:
-        r_value = -1.0
-    elif r_value > rrr:
-        r_value = rrr
-    return r_value * qty * r_size - (fee_entry + fee_exit + funding_acc)
+def _net_pnl(side_val, entry_price, exit_price, qty,
+             sl_perc, tp_perc, costs, use_forex, clamp_results):
+    """Net pnl of a trade. With `clamp_results`, pnl before costs is clipped
+    to [-1R, +RRR*R], where R is the stop distance times the quantity."""
+    move = (exit_price - entry_price) if side_val == 1 else (entry_price - exit_price)
+    if clamp_results and sl_perc > 0.0:
+        r_size = sl_perc if use_forex else entry_price * (sl_perc / 100.0)
+        r_value = min(max((qty * move) / (qty * r_size), -1.0), tp_perc / sl_perc)
+        return r_value * qty * r_size - costs
+    return qty * move - costs
 
 
 @njit(cache=True)
@@ -1375,12 +1369,12 @@ def _backtest_numba_core(o, h, l, c, sig,
                          use_sl, use_tp,
                          # numeric constants --------------------------------------------
                          # tp_by_bar[i] is the target of a position opened on bar i
-                         sl_perc, tp_by_bar, pip_size,
+                         sl_perc, tp_by_bar,
                          fee_rate, slip, funding_rate,
                          position_size, account_size,
                          # hold-period bin -----------------------------------
                          max_hold_bars,
-                         # clamp realized pnl-before-costs to [-1R, +RRR*R] (crypto only)
+                         # clamp realized pnl-before-costs to [-1R, +RRR*R]
                          clamp_results,
                          # carryin -----------------------------------------------------
                          carry_side, carry_ent_idx, carry_entry_price):
@@ -1409,8 +1403,7 @@ def _backtest_numba_core(o, h, l, c, sig,
     # position's life. Decomposition identity:
     #     gross_pnl - fee - slippage - funding == net_pnl  (to 1e-9)
     # net_pnl is stored explicitly alongside the existing pnl field for
-    # API symmetry; they are numerically equal by construction. Forex
-    # mode emits slippage=funding=0 (R-unit math folds those terms in).
+    # API symmetry; they are numerically equal by construction.
     trades_fee     = List.empty_list(types.float64)
     trades_slip    = List.empty_list(types.float64)
     trades_funding = List.empty_list(types.float64)
@@ -1436,8 +1429,7 @@ def _backtest_numba_core(o, h, l, c, sig,
         open_pos    = 1 if carry_side == 1 else -1
         ent_bar     = carry_ent_idx
         entry_price = carry_entry_price
-        qty         = position_size / entry_price
-        fee_entry   = position_size * fee_rate
+        qty, fee_entry = _open_size(entry_price, position_size, sl_perc, fee_rate, use_forex)
         if not use_forex:
             # no equity update yet (will happen on exit)
             pass
@@ -1483,20 +1475,9 @@ def _backtest_numba_core(o, h, l, c, sig,
             if open_pos == -1:
                 exit_price = _fill(price_open, 1, slip, use_forex)
                 fee_exit   = qty * exit_price * fee_rate
-                if use_forex:
-                    price_move      = entry_price - exit_price
-                    price_move_pips = price_move / pip_size
-                    stop_pips       = sl_perc / pip_size
-                    RRR             = tp_perc / sl_perc
-                    trade_res       = (price_move_pips / (RRR*stop_pips)) * RRR
-                    trade_res       = max(min(trade_res, RRR), -1)
-                    pnl = trade_res * position_size_fx - (fee_entry + fee_exit)
-                elif clamp_results and sl_perc > 0.0:
-                    pnl = _clamp_crypto_pnl(-1, entry_price, exit_price, qty,
-                                             sl_perc, tp_perc,
-                                             fee_entry, fee_exit, funding_acc)
-                else:
-                    pnl = qty * (entry_price - exit_price) - (fee_entry + fee_exit + funding_acc)
+                pnl = _net_pnl(-1, entry_price, exit_price, qty,
+                               sl_perc, tp_perc, fee_entry + fee_exit + funding_acc,
+                               use_forex, clamp_results)
                 # cost decomposition.
                 fee_v, slip_v, fund_v, gross_v = _decompose_costs(
                     -1, entry_price, exit_price, qty,
@@ -1526,9 +1507,8 @@ def _backtest_numba_core(o, h, l, c, sig,
 
             # 1b) open long
             if open_pos == 0:
-                fee_entry = position_size * fee_rate
                 entry_price = _fill(price_open, 1, slip, use_forex)
-                qty         = position_size / entry_price
+                qty, fee_entry = _open_size(entry_price, position_size, sl_perc, fee_rate, use_forex)
                 open_pos    = 1
                 ent_bar     = idx
                 tp_perc     = tp_by_bar[idx]
@@ -1537,20 +1517,9 @@ def _backtest_numba_core(o, h, l, c, sig,
             if open_pos == 1:
                 exit_price = _fill(price_open, -1, slip, use_forex)
                 fee_exit   = qty * exit_price * fee_rate
-                if use_forex:
-                    price_move      = exit_price - entry_price
-                    price_move_pips = price_move / pip_size
-                    stop_pips       = sl_perc / pip_size
-                    RRR             = tp_perc / sl_perc
-                    trade_res       = (price_move_pips / (RRR*stop_pips)) * RRR
-                    trade_res       = max(min(trade_res, RRR), -1)
-                    pnl = trade_res * position_size_fx - (fee_entry + fee_exit)
-                elif clamp_results and sl_perc > 0.0:
-                    pnl = _clamp_crypto_pnl(1, entry_price, exit_price, qty,
-                                             sl_perc, tp_perc,
-                                             fee_entry, fee_exit, funding_acc)
-                else:
-                    pnl = qty * (exit_price - entry_price) - (fee_entry + fee_exit + funding_acc)
+                pnl = _net_pnl(1, entry_price, exit_price, qty,
+                               sl_perc, tp_perc, fee_entry + fee_exit + funding_acc,
+                               use_forex, clamp_results)
                 # cost decomposition.
                 fee_v, slip_v, fund_v, gross_v = _decompose_costs(
                     1, entry_price, exit_price, qty,
@@ -1578,9 +1547,8 @@ def _backtest_numba_core(o, h, l, c, sig,
                 open_pos = 0
 
             if open_pos == 0:
-                fee_entry = position_size * fee_rate
                 entry_price = _fill(price_open, -1, slip, use_forex)
-                qty         = position_size / entry_price
+                qty, fee_entry = _open_size(entry_price, position_size, sl_perc, fee_rate, use_forex)
                 open_pos    = -1
                 ent_bar     = idx
                 tp_perc     = tp_by_bar[idx]
@@ -1588,20 +1556,9 @@ def _backtest_numba_core(o, h, l, c, sig,
         elif code == 2 and open_pos == 1:  # long  close
             exit_price = _fill(price_open, -1, slip, use_forex)
             fee_exit   = qty * exit_price * fee_rate
-            if use_forex:
-                price_move      = exit_price - entry_price
-                price_move_pips = price_move / pip_size
-                stop_pips       = sl_perc / pip_size
-                RRR             = tp_perc / sl_perc
-                trade_res       = (price_move_pips / (RRR*stop_pips)) * RRR
-                trade_res       = max(min(trade_res, RRR), -1)
-                pnl = trade_res * position_size_fx - (fee_entry + fee_exit)
-            elif clamp_results and sl_perc > 0.0:
-                pnl = _clamp_crypto_pnl(1, entry_price, exit_price, qty,
-                                         sl_perc, tp_perc,
-                                         fee_entry, fee_exit, funding_acc)
-            else:
-                pnl = qty * (exit_price - entry_price) - (fee_entry + fee_exit + funding_acc)
+            pnl = _net_pnl(1, entry_price, exit_price, qty,
+                           sl_perc, tp_perc, fee_entry + fee_exit + funding_acc,
+                           use_forex, clamp_results)
             # cost decomposition.
             fee_v, slip_v, fund_v, gross_v = _decompose_costs(
                 1, entry_price, exit_price, qty,
@@ -1631,20 +1588,9 @@ def _backtest_numba_core(o, h, l, c, sig,
         elif code == 4 and open_pos == -1: # short  close
             exit_price = _fill(price_open, 1, slip, use_forex)
             fee_exit   = qty * exit_price * fee_rate
-            if use_forex:
-                price_move      = entry_price - exit_price
-                price_move_pips = price_move / pip_size
-                stop_pips       = sl_perc / pip_size
-                RRR             = tp_perc / sl_perc
-                trade_res       = (price_move_pips / (RRR*stop_pips)) * RRR
-                trade_res       = max(min(trade_res, RRR), -1)
-                pnl = trade_res * position_size_fx - (fee_entry + fee_exit)
-            elif clamp_results and sl_perc > 0.0:
-                pnl = _clamp_crypto_pnl(-1, entry_price, exit_price, qty,
-                                         sl_perc, tp_perc,
-                                         fee_entry, fee_exit, funding_acc)
-            else:
-                pnl = qty * (entry_price - exit_price) - (fee_entry + fee_exit + funding_acc)
+            pnl = _net_pnl(-1, entry_price, exit_price, qty,
+                           sl_perc, tp_perc, fee_entry + fee_exit + funding_acc,
+                           use_forex, clamp_results)
             # cost decomposition.
             fee_v, slip_v, fund_v, gross_v = _decompose_costs(
                 -1, entry_price, exit_price, qty,
@@ -1705,19 +1651,9 @@ def _backtest_numba_core(o, h, l, c, sig,
                 fee_exit   = qty * exit_price * fee_rate
 
                 # ----- PNL --------------------------------------------------
-                if use_forex:
-                    if is_sl_hit:
-                        pnl = -position_size_fx - (fee_entry + fee_exit)
-                    else:
-                        RRR = tp_perc / sl_perc
-                        pnl = position_size_fx * RRR - (fee_entry + fee_exit)
-                elif clamp_results and sl_perc > 0.0:
-                    pnl = _clamp_crypto_pnl(open_pos, entry_price, exit_price, qty,
-                                             sl_perc, tp_perc,
-                                             fee_entry, fee_exit, funding_acc)
-                else:
-                    pnl = qty * ((exit_price - entry_price) if open_pos==1 else (entry_price - exit_price)) \
-                          - (fee_entry + fee_exit + funding_acc)
+                pnl = _net_pnl(open_pos, entry_price, exit_price, qty,
+                               sl_perc, tp_perc, fee_entry + fee_exit + funding_acc,
+                               use_forex, clamp_results)
                 # cost decomposition BEFORE funding_acc reset so
                 # the helper sees the funding actually paid on this leg.
                 fee_v, slip_v, fund_v, gross_v = _decompose_costs(
@@ -1757,21 +1693,9 @@ def _backtest_numba_core(o, h, l, c, sig,
         price_last = o[-1]
         exit_price = _fill(price_last, -open_pos, slip, use_forex)
         fee_exit   = qty * exit_price * fee_rate
-        if use_forex:
-            price_move      = (exit_price - entry_price) if open_pos==1 else (entry_price - exit_price)
-            price_move_pips = price_move / pip_size
-            stop_pips       = sl_perc / pip_size
-            RRR             = tp_perc / sl_perc
-            trade_res       = (price_move_pips / (RRR*stop_pips)) * RRR
-            trade_res       = max(min(trade_res, RRR), -1)
-            pnl = trade_res * position_size_fx - (fee_entry + fee_exit)
-        elif clamp_results and sl_perc > 0.0:
-            pnl = _clamp_crypto_pnl(open_pos, entry_price, exit_price, qty,
-                                     sl_perc, tp_perc,
-                                     fee_entry, fee_exit, funding_acc)
-        else:
-            pnl = qty * ((exit_price - entry_price) if open_pos==1 else (entry_price - exit_price)) \
-                  - (fee_entry + fee_exit + funding_acc)
+        pnl = _net_pnl(open_pos, entry_price, exit_price, qty,
+                       sl_perc, tp_perc, fee_entry + fee_exit + funding_acc,
+                       use_forex, clamp_results)
         # cost decomposition (force-close on last bar; no
         # funding_acc reset needed: kernel returns shortly after).
         fee_v, slip_v, fund_v, gross_v = _decompose_costs(
@@ -1869,9 +1793,6 @@ def _bar_based_sharpe(df, trades, use_forex, account_size):
     close = df["close"].to_numpy(dtype=float)
     realized = np.zeros(n)
     unreal = np.zeros(n)
-    if use_forex:
-        sl_dist = SL_PERCENTAGE * PIP_SIZE
-        rrr = (TP_PERCENTAGE / SL_PERCENTAGE) if SL_PERCENTAGE else 1.0
     for side, ent, exi, ep, xp, qty, pnl, *_ in trades:   # trades carry extra cost/panel fields; bar-Sharpe uses the first 7
         e, x = int(ent), int(exi)
         if x < e:
@@ -1880,11 +1801,7 @@ def _bar_based_sharpe(df, trades, use_forex, account_size):
             realized[x:] += pnl
         d = 1.0 if side == 1 else -1.0
         for i in range(e, min(x, n)):
-            if use_forex:
-                r = (d * (close[i] - ep) / sl_dist) if sl_dist else 0.0
-                unreal[i] = min(max(r, -1.0), rrr) * POSITION_SIZE
-            else:
-                unreal[i] = d * qty * (close[i] - ep)
+            unreal[i] = d * qty * (close[i] - ep)
     if use_forex:
         bar_eq = realized + unreal               # R-units around 0
         ret = np.diff(bar_eq)                     # additive R increments
@@ -1915,6 +1832,8 @@ def backtest(df, raw_sig, carry_in=None, tp_by_bar=None):
     """Backtest one signal array. `tp_by_bar`, if given, holds the target of a
     position opened on each bar, in the units of TP_PERCENTAGE, and switches
     the target on."""
+    if FOREX_MODE and not SL_PERCENTAGE > 0:
+        raise ValueError("forex mode sizes trades by the stop distance; SL_PERCENTAGE must be > 0")
     # Build normalized signal inputs and route them to the Numba core.
     prep = _prepare_backtest_inputs(df, raw_sig)
 
@@ -1934,13 +1853,12 @@ def backtest(df, raw_sig, carry_in=None, tp_by_bar=None):
         USE_SL, USE_TP or tp_by_bar is not None,
         SL_PERCENTAGE,
         np.full(len(df), float(TP_PERCENTAGE)) if tp_by_bar is None else tp_by_bar,
-        PIP_SIZE,
         FEE_PCT/100, SLIPPAGE_PCT*(PIP_SIZE if FOREX_MODE else 0.01),
         0.0 if FOREX_MODE else FUNDING_FEE/100,
         1.0 if FOREX_MODE else RISK_AMOUNT,
         ACCOUNT_SIZE,
         MAX_HOLD_BARS,
-        CLAMP_RESULTS,                                  # crypto R-clamp toggle
+        CLAMP_RESULTS,
         carry_side_num, carry_ent, carry_price
     )
 
