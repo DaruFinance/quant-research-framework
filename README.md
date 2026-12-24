@@ -90,6 +90,8 @@ $env:BT_CSV = "data/SOLUSDT_1h.csv"; python -m backtester
 No data download is required. The bundled Binance spot fixture contains 53,182
 hourly OHLCV bars, from SOLUSDT's first available bar on 2020-08-11 06:00 UTC
 through 2026-09-05 23:00 UTC, and the run prints the IS / OOS / walk-forward metrics.
+That is shorter than the default 10,000 training plus 90,000 test bars, so the
+run tests on every bar after the first training window and prints a note.
 
 To download another market:
 
@@ -332,7 +334,8 @@ continuously by the `parity_*.py` suite in CI.
 Cross-*architecture* parity, by contrast, **is** byte-identical. The Rust
 port compiled for `aarch64-unknown-linux-gnu` reproduces every printed
 metric digit exactly against committed x86_64 goldens, across all six
-bundled datasets (194 metric lines each, 1,164 in total), gated in CI by
+bundled datasets (954 metric lines in total; files shorter than the
+default windows have fewer walk-forward stages), gated in CI by
 [`tools/parity_arch.py`](https://github.com/DaruFinance/quant-research-framework-rs/blob/main/tools/parity_arch.py)
 on an x86_64 drift guard, a QEMU aarch64 run, and a native ARM runner.
 
