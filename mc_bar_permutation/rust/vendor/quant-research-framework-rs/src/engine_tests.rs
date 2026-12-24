@@ -219,3 +219,11 @@ fn oos_halves_split_the_test_trades_by_exit() {
     first.pnl = -1_000.0;
     assert!((metrics_from_trades(&[first], &cfg).max_drawdown - 0.01).abs() < 1e-12);
 }
+
+#[test]
+fn the_walk_forward_summary_is_in_r_in_forex_mode() {
+    let text = wfo_summary("WFO Summary", &[2.0, -1.0, 4.0], 0.5, true);
+    assert!(text.contains("Total OOS ROI: 5.00R") && text.contains("Final equity: 5.50R"), "{text}");
+    let text = wfo_summary("WFO Summary", &[0.002, -0.001], 1.0, false);
+    assert!(text.contains("Total OOS ROI: $100.00") && text.contains("Final equity: $100100.00"), "{text}");
+}

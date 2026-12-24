@@ -1,5 +1,5 @@
 Source: https://github.com/DaruFinance/quant-research-framework-rs
-Snapshot commit: ae9f299ee543d9c137b3acbd4746304eadb06689
+Snapshot commit: 8101bd45e163e4976555e86a12406a697dfa5b9d
 License: Apache-2.0 (see LICENSE)
 Contents: src/ and Cargo.toml are unmodified copies
 Purpose: repository-local Rust bar reconstruction and frozen full-backtest engine

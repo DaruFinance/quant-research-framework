@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A session ends at its end time and at every change of New York date. Files
+  that leave out the closed hours used to carry positions overnight, and the
+  bar at the end time was treated in two ways.
+- The lookback stress test moves every regime's lookback by the same step.
+- The overfitting report in regime mode uses the regime search's own trials.
+- `JPY` in the file name sets the pip size whatever its case.
 - Funding is charged once. It was taken from the running equity when due and
   again inside the trade's net PnL, so reported ROI and drawdown were too low
   whenever a position paid funding (#27). Trade ledgers were already correct.

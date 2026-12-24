@@ -115,16 +115,14 @@ const FOREX_TP_PIPS: f64 = 90.0;
 const SHARPE_BAR: bool = false;
 
 // Session mode: when true, only entries inside the NY tz
-// [SESSION_START_HOUR, SESSION_END_HOUR) window are taken; positions are
+// [SESSION_START_HOUR:00, SESSION_END_HOUR:SESSION_END_MINUTE) window are taken; positions are
 // force-closed on the last in-session bar of each NY-tz day. Times are
 // interpreted in America/New_York with DST (matches Python's load_ohlc
 // + in_session semantics).
 const USE_SESSIONS: bool = false;
 const SESSION_START_HOUR: u32 = 8;    // NY local hour
-const SESSION_END_HOUR: u32 = 17;     // NY local hour (exclusive); covers the
-                                      // 16:00..16:59 range which matches
-                                      // Python's "8:00".."16:50" window for
-                                      // any bar whose minute is < 50.
+const SESSION_END_HOUR: u32 = 16;     // NY local time of the end (exclusive),
+const SESSION_END_MINUTE: u32 = 50;   // 16:50 as in Python's SESSION_END.
 
 // Robustness scenario flag: news-candle injection (sparse high-vol wicks).
 // When the scenario list contains "NEWS_CANDLES_INJECTION", inject_news_candles
@@ -312,6 +310,8 @@ pub struct Config {
     pub use_sessions: bool,
     pub session_start_hour: u32,
     pub session_end_hour: u32,
+    /// Minutes past `session_end_hour`; the end itself is outside the session.
+    pub session_end_minute: u32,
     /// Split the test period into two halves, OOS1 and OOS2: both are
     /// reported and the stress tests run on OOS1.
     pub use_oos2: bool,
@@ -388,6 +388,7 @@ impl Config {
                  use_sessions: USE_SESSIONS,
                  session_start_hour: SESSION_START_HOUR,
                  session_end_hour: SESSION_END_HOUR,
+                 session_end_minute: SESSION_END_MINUTE,
                  use_oos2: USE_OOS2, use_regime_seg: false, pip_size: 0.0001,
                  account_size: ACCOUNT_SIZE, mask_exits: false,
                  max_hold_bars: 0, clamp_results: false,
@@ -443,12 +444,16 @@ impl Config {
         self.pip_size = resolve_pip_size(csv_path);
         self
     }
+    /// Session from `start_h`:00 to `end_h`:00 New York time, end excluded.
     pub fn with_sessions(mut self, on: bool, start_h: u32, end_h: u32) -> Self {
-        self.use_sessions = on; self.session_start_hour = start_h; self.session_end_hour = end_h; self
+        self.use_sessions = on; self.session_start_hour = start_h; self.session_end_hour = end_h;
+        self.session_end_minute = 0;
+        self
     }
     pub fn with_oos2(mut self, on: bool) -> Self {
+        if on && !self.use_oos2 { self.oos_candles *= 2; }
+        if !on && self.use_oos2 { self.oos_candles /= 2; }
         self.use_oos2 = on;
-        self.oos_candles = if on { OOS_CANDLES_BASE * 2 } else { OOS_CANDLES_BASE };
         self
     }
     pub fn with_mask_exits(mut self, on: bool) -> Self { self.mask_exits = on; self }
@@ -494,6 +499,12 @@ fn utc_hour_minute(unix_ts: i64) -> (u32, u32) {
     let hour = (secs_in_day / 3600) as u32;
     let minute = ((secs_in_day % 3600) / 60) as u32;
     (hour, minute)
+}
+
+fn ny_date(unix_ts: i64) -> chrono::NaiveDate {
+    chrono::Utc.timestamp_opt(unix_ts, 0).single()
+        .expect("invalid unix timestamp")
+        .with_timezone(&New_York).date_naive()
 }
 
 fn ny_hour_minute(unix_ts: i64) -> (u32, u32) {
@@ -684,6 +695,10 @@ pub fn parse_signals(raw: &[i8]) -> Vec<i8> {
 /// emitting a flip (matches Python's `_parse_signals_numba` semantics).
 /// `in_flags` must be the same length as `raw` if provided.
 pub fn parse_signals_with_flags(raw: &[i8], in_flags: Option<&[bool]>) -> Vec<i8> {
+    parse_signals_core(raw, in_flags, None)
+}
+
+fn parse_signals_core(raw: &[i8], in_flags: Option<&[bool]>, new_day: Option<&[bool]>) -> Vec<i8> {
     let n = raw.len();
     let mut sig = vec![0i8; n];
     let mut pos: i8 = 0;
@@ -696,7 +711,7 @@ pub fn parse_signals_with_flags(raw: &[i8], in_flags: Option<&[bool]>) -> Vec<i8
             in_prev = false;
             continue;
         }
-        if !in_prev {
+        if !in_prev || new_day.is_some_and(|d| d[i]) {
             pos = r;
             in_prev = true;
             continue;
@@ -712,9 +727,18 @@ pub fn parse_signals_with_flags(raw: &[i8], in_flags: Option<&[bool]>) -> Vec<i8
 pub fn compute_in_flags(bars: &[Bar], cfg: &Config) -> Vec<bool> {
     bars.iter().map(|b| {
         if !cfg.use_sessions { return true; }
-        let (h, _m) = ny_hour_minute(b.time_unix);
-        h >= cfg.session_start_hour && h < cfg.session_end_hour
+        let (h, m) = ny_hour_minute(b.time_unix);
+        h >= cfg.session_start_hour
+            && h * 60 + m < cfg.session_end_hour * 60 + cfg.session_end_minute
     }).collect()
+}
+
+/// True where a bar's New York date differs from the bar before it. A session
+/// never runs past midnight, so the change of date ends it even when the file
+/// has no bar outside the session.
+fn new_day(bars: &[Bar]) -> Vec<bool> {
+    let days: Vec<_> = bars.iter().map(|b| ny_date(b.time_unix)).collect();
+    (0..days.len()).map(|i| i > 0 && days[i] != days[i - 1]).collect()
 }
 
 /// Engine-internal session-aware parse: applies the session mask up front
@@ -722,7 +746,7 @@ pub fn compute_in_flags(bars: &[Bar], cfg: &Config) -> Vec<bool> {
 fn parse_signals_for(raw: &[i8], bars: &[Bar], cfg: &Config) -> Vec<i8> {
     if cfg.use_sessions {
         let flags = compute_in_flags(bars, cfg);
-        parse_signals_with_flags(raw, Some(&flags))
+        parse_signals_core(raw, Some(&flags), Some(&new_day(bars)))
     } else {
         parse_signals_with_flags(raw, None)
     }
@@ -790,16 +814,13 @@ fn backtest_core(bars: &[Bar], sig: &[i8], cfg: &Config, targets: Option<&[f64]>
         }).collect()
     };
 
-    let in_session: Vec<bool> = bars.iter().map(|b| {
-        if !cfg.use_sessions { return true; }
-        let (h, _m) = ny_hour_minute(b.time_unix);
-        h >= cfg.session_start_hour && h < cfg.session_end_hour
-    }).collect();
+    let in_session: Vec<bool> = compute_in_flags(bars, cfg);
     let session_end_bar: Vec<bool> = {
         let mut out = vec![false; bars.len()];
         if cfg.use_sessions {
+            let new_day = new_day(bars);
             for i in 0..bars.len() {
-                let next_in = if i + 1 < bars.len() { in_session[i + 1] } else { false };
+                let next_in = i + 1 < bars.len() && in_session[i + 1] && !new_day[i + 1];
                 if in_session[i] && !next_in { out[i] = true; }
             }
         }
@@ -1669,11 +1690,15 @@ fn walk_forward(all_bars: &[Bar], eq_is_baseline: &[f64], cfg: &mut Config, stra
 
     let eq_seed = eq_is_first.as_deref().unwrap_or(eq_is_baseline);
     let seed_last = *eq_seed.last().unwrap_or(&1.0);
-    let cum_oos: f64 = all_oos_rets.iter().sum();
-    println!("\n WFO Summary ");
-    println!("  Total OOS return segments: {}", all_oos_rets.len());
-    println!("  Total OOS ROI: ${:.2}", cum_oos * ACCOUNT_SIZE);
-    println!("  Final equity: ${:.2}", (seed_last + cum_oos) * ACCOUNT_SIZE);
+    print!("{}", wfo_summary("WFO Summary", &all_oos_rets, seed_last, cfg.use_forex));
+}
+
+/// The closing lines of a walk-forward run: money, or R in forex mode.
+fn wfo_summary(title: &str, rets: &[f64], start: f64, forex: bool) -> String {
+    let total: f64 = rets.iter().sum();
+    let show = |v: f64| if forex { format!("{v:.2}R") } else { format!("${:.2}", v * ACCOUNT_SIZE) };
+    format!("\n {title} \n  Total OOS return segments: {}\n  Total OOS ROI: {}\n  Final equity: {}\n",
+            rets.len(), show(total), show(start + total))
 }
 
 // ============================================================================
@@ -2288,11 +2313,7 @@ fn walk_forward_regime(
 
     let eq_seed = eq_is_first.as_deref().unwrap_or(eq_is_baseline);
     let seed_last = *eq_seed.last().unwrap_or(&1.0);
-    let cum: f64 = all_oos_rets.iter().sum();
-    println!("\n WFO+Regime Summary ");
-    println!("  Total OOS return segments: {}", all_oos_rets.len());
-    println!("  Total OOS ROI: ${:.2}", cum * ACCOUNT_SIZE);
-    println!("  Final equity: ${:.2}", (seed_last + cum) * ACCOUNT_SIZE);
+    print!("{}", wfo_summary("WFO+Regime Summary", &all_oos_rets, seed_last, cfg.use_forex));
 }
 
 /// Run the full pipeline with regime segmentation. Use this entry point
