@@ -103,12 +103,11 @@ def emit_surface_classic(bt, is_df, window_idx: str, write_header: bool) -> None
     _write(bt, rows, write_header)
 
 
-def _eval_cell_regime(bt, dfi, regimes, raw_by_lb, best_lbs,
+def _eval_cell_regime(bt, dfi, regimes, raw_by_lb, best_lbs, best_rrrs,
                       reg, lb: int, sl_cell: float):
-    """Mirror of optimize_regimes_sequential._evaluate (__init__.py:2291-2360)
-    for one (regime, lb, sl) cell. RRR cap 5.0 / range 1..6, in-regime trade
-    filter, slippage-adjusted entry/exit prices. `best_lbs` holds the FINAL
-    optimised LBs for non-swept regimes. try/finally restore."""
+    """Mirror of optimize_regimes_sequential._evaluate
+    for one (regime, lb, sl) cell. `best_lbs` and `best_rrrs` hold the FINAL
+    choices for the non-swept regimes. try/finally restore."""
     temp_lbs = dict(best_lbs)
     temp_lbs[reg] = lb
 
@@ -124,49 +123,23 @@ def _eval_cell_regime(bt, dfi, regimes, raw_by_lb, best_lbs,
             _, met, _, _, _ = bt.backtest(dfi, sig)
             return met, 0
 
-        g['TP_PERCENTAGE'] = 5 * sl_cell
-        g['USE_TP'] = True
-        bt._runtime_state['last_unfiltered_raw'] = None
-        trades_p, _, _, _, _ = bt.backtest(dfi, sig)
-
-        peak_Rs, close_Rs = [], []
-        for side, ent, exi, entry, exit_p, *_ in trades_p:
-            if regimes.iloc[ent] != reg:
-                continue
-            risk = entry * sl_cell / 100.0
-            if risk == 0.0:
-                continue
-            is_long = (side == 'long') if bt.LEGACY_SIDE_BUG else (side == 1)
-            if is_long:
-                seg = dfi['high'].iloc[ent:exi + 1].values
-                peak_Rs.append(min((seg.max() - entry) / risk, 5.0))
-                close_Rs.append((exit_p - entry) / risk)
-            else:
-                seg = dfi['low'].iloc[ent:exi + 1].values
-                peak_Rs.append(min((entry - seg.min()) / risk, 5.0))
-                close_Rs.append((entry - exit_p) / risk)
-
-        best_rrr_cand = 0
-        if peak_Rs:
-            arr_p, arr_c = np.array(peak_Rs), np.array(close_Rs)
-            sums = {r: np.where(arr_p >= r, r, arr_c).sum() for r in range(1, 6)}
-            best_rrr_cand = int(max(sums, key=sums.get))
-            g['TP_PERCENTAGE'] = best_rrr_cand * sl_cell
-            g['USE_TP'] = True
-        bt._runtime_state['last_unfiltered_raw'] = None
-        _, met, _, _, _ = bt.backtest(dfi, sig)
-        if best_rrr_cand:
-            met['RRR'] = best_rrr_cand
-        return met, best_rrr_cand
+        best = None
+        for rrr in bt.REGIME_RRR_MULTIPLES:
+            tp = bt._regime_targets(regimes, {**best_rrrs, reg: rrr})
+            met = bt.backtest(dfi, sig, tp_by_bar=tp)[1]
+            if best is None or met['ROI'] > best[1]['ROI']:
+                best = rrr, met
+        best[1]['RRR'] = best[0]
+        return best[1], best[0]
     finally:
         g['TP_PERCENTAGE'], g['USE_TP'], g['SL_PERCENTAGE'] = old_tp, old_tp_flag, old_sl
 
 
-def emit_surface_regime(bt, is_df, best_lbs, window_idx: str,
+def emit_surface_regime(bt, is_df, best_lbs, best_rrrs, window_idx: str,
                         write_header: bool) -> None:
     """Dense regime IS surface for one WFO window, one grid block per
     (window, present-regime). `best_lbs` = the optimiser's FINAL per-regime
-    pick (threaded from the caller)."""
+    picks and `best_rrrs` their targets (threaded from the caller)."""
     dfi = bt.compute_indicators(is_df, bt.DEFAULT_LB)
     regimes = bt.detect_regimes(dfi)
 
@@ -190,7 +163,7 @@ def emit_surface_regime(bt, is_df, best_lbs, window_idx: str,
             sl_cell = bt.SL_PERCENTAGE * mult
             for lb in lbs_candidates:
                 met, rrr = _eval_cell_regime(
-                    bt, dfi, regimes, raw_by_lb, final_lbs,
+                    bt, dfi, regimes, raw_by_lb, final_lbs, best_rrrs,
                     reg, lb, sl_cell)
                 rows.append([window_idx, reg, lb, rrr, si, sl_cell, smode,
                              met['ROI'], met['PF'], met['Sharpe'],

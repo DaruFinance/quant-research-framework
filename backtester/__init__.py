@@ -95,14 +95,6 @@ MASK_EXITS = False        # confluence filter: when False (default), the
                           # When True, the rule applies to exits too: useful for
                           # strategies where exit signals also need confirmation.
 
-LEGACY_SIDE_BUG = False   # RRR-optimisation side comparison: the original
-                          # `side == 'long'` test compared int8 against str and
-                          # always took the else (short) branch. Default is now
-                          # the corrected `side == 1` test. Set True to
-                          # reproduce numerical results of research published
-                          # against versions <= v0.2.4 that depended on the
-                          # buggy code path. See CHANGELOG v0.2.5.
-
 # Forex mode: when True, use pip-based risk units.
 FOREX_MODE = False        # Convert percentage distances to pip distances.
 
@@ -305,7 +297,6 @@ class Config:
     # Confluence + legacy
     confluences: Optional[str] = None
     mask_exits: bool = False
-    legacy_side_bug: bool = False
 
     # Forex
     forex_mode: bool = False
@@ -387,7 +378,6 @@ class Config:
         'optimize_rrr': 'OPTIMIZE_RRR',
         'confluences': 'CONFLUENCES',
         'mask_exits': 'MASK_EXITS',
-        'legacy_side_bug': 'LEGACY_SIDE_BUG',
         'forex_mode': 'FOREX_MODE',
         'pip_size': 'PIP_SIZE',
         'clamp_results': 'CLAMP_RESULTS',
@@ -1391,7 +1381,8 @@ def _backtest_numba_core(o, h, l, c, sig,
                          use_forex, use_sessions, use_regime,
                          use_sl, use_tp,
                          # numeric constants --------------------------------------------
-                         sl_perc, tp_perc, pip_size,
+                         # tp_by_bar[i] is the target of a position opened on bar i
+                         sl_perc, tp_by_bar, pip_size,
                          fee_rate, slip, funding_rate,
                          position_size, account_size,
                          # hold-period bin -----------------------------------
@@ -1440,6 +1431,7 @@ def _backtest_numba_core(o, h, l, c, sig,
     entry_price  = 0.0
     qty          = 0.0
     fee_entry    = 0.0
+    tp_perc      = tp_by_bar[0]
 
     if use_forex:
         position_size_fx = position_size   # = 1.0 (see wrapper)
@@ -1546,6 +1538,7 @@ def _backtest_numba_core(o, h, l, c, sig,
                 qty         = position_size / entry_price
                 open_pos    = 1
                 ent_bar     = idx
+                tp_perc     = tp_by_bar[idx]
 
         elif code == 3:                   # go short (mirror)
             if open_pos == 1:
@@ -1597,6 +1590,7 @@ def _backtest_numba_core(o, h, l, c, sig,
                 qty         = position_size / entry_price
                 open_pos    = -1
                 ent_bar     = idx
+                tp_perc     = tp_by_bar[idx]
 
         elif code == 2 and open_pos == 1:  # long  close
             exit_price = price_open * (1 - slip)
@@ -1924,7 +1918,10 @@ def _bar_based_sharpe(df, trades, use_forex, account_size):
 
 
 # User-facing wrapper (keeps backward-compatible signature).
-def backtest(df, raw_sig, carry_in=None):
+def backtest(df, raw_sig, carry_in=None, tp_by_bar=None):
+    """Backtest one signal array. `tp_by_bar`, if given, holds the target of a
+    position opened on each bar, in the units of TP_PERCENTAGE, and switches
+    the target on."""
     # Build normalized signal inputs and route them to the Numba core.
     prep = _prepare_backtest_inputs(df, raw_sig)
 
@@ -1941,8 +1938,10 @@ def backtest(df, raw_sig, carry_in=None):
         prep["session_idxs"], prep["session_end"],
         prep["funding_mask"],
         FOREX_MODE, TRADE_SESSIONS, USE_REGIME_SEG,
-        USE_SL, USE_TP,
-        SL_PERCENTAGE, TP_PERCENTAGE, PIP_SIZE,
+        USE_SL, USE_TP or tp_by_bar is not None,
+        SL_PERCENTAGE,
+        np.full(len(df), float(TP_PERCENTAGE)) if tp_by_bar is None else tp_by_bar,
+        PIP_SIZE,
         FEE_PCT/100, SLIPPAGE_PCT*(PIP_SIZE if FOREX_MODE else 0.01),
         0.0 if FOREX_MODE else FUNDING_FEE/100,
         1.0 if FOREX_MODE else RISK_AMOUNT,
@@ -1966,7 +1965,8 @@ def backtest(df, raw_sig, carry_in=None):
     return trades, metrics, eq_frac, rets, None
 
 
-RRR_MULTIPLES = range(1, 4)     # targets tried, as multiples of the stop
+RRR_MULTIPLES = range(1, 4)         # targets tried, as multiples of the stop
+REGIME_RRR_MULTIPLES = range(1, 6)  # the same, in regime mode
 
 
 @contextmanager
@@ -1983,6 +1983,19 @@ def _target(rrr):
         yield
     finally:
         g['TP_PERCENTAGE'], g['USE_TP'] = old
+
+
+def _regime_targets(regimes, best_rrrs):
+    """Per-bar targets from the multiple chosen for each regime, or None when
+    no regime has one. A regime without a multiple keeps TP_PERCENTAGE."""
+    chosen = {r: v for r, v in (best_rrrs or {}).items() if v is not None}
+    if not chosen:
+        return None
+    labels = np.asarray(regimes)
+    tp = np.full(len(labels), float(TP_PERCENTAGE))
+    for reg, rrr in chosen.items():
+        tp[labels == reg] = rrr * SL_PERCENTAGE
+    return tp
 
 
 def _search_target(dfi, sig, multiples=RRR_MULTIPLES):
@@ -2278,83 +2291,24 @@ def export_trades(trades, df, strat, window, sample, path, write_header):
     _safe_append_or_write_trade_csv(df_export, path, write_header)
 
 
-def backtest_continuous_regime(df, best_lbs):
+def backtest_continuous_regime(df, best_lbs, best_rrrs=None):
     """
-    Continuous regime-switching backtest with RRR applied exactly
-    as in optimiser().
+    Continuous regime-switching backtest at given per-regime lookbacks and
+    target multiples. Nothing is chosen on `df`.
     """
-    # 1) indicators the regime detector needs
     dfi = compute_indicators(df, DEFAULT_LB)
-
-    # 2) label regimes
     regimes = detect_regimes(dfi)
-
-    # 3) build full raw & filter
-    raw_full = create_regime_signals(df, best_lbs, regimes)
-    raw_full = filter_raw_signals(raw_full, regimes)
-
-    # 4) RRR optimisation on the full signal (exactly like optimiser)
-    if OPTIMIZE_RRR:
-        old_tp, old_flag = TP_PERCENTAGE, USE_TP
-        globals()['TP_PERCENTAGE'] = 5 * SL_PERCENTAGE
-        globals()['USE_TP']        = True
-
-        _runtime_state['last_unfiltered_raw'] = raw_full.copy()
-        trades_probe, _, _, _, _ = backtest(dfi, parse_signals(raw_full, dfi['time']))
-
-        # compute peak_Rs & close_Rs
-        peak_Rs, close_Rs = [], []
-        for side, e, x, _, _, *_ in trades_probe:
-            entry = dfi['close'].iloc[e]
-            risk  = entry * SL_PERCENTAGE/100
-            is_long = (side == 'long') if LEGACY_SIDE_BUG else (side == 1)
-            if is_long:
-                seg       = dfi['high'].iloc[e:x+1].values
-                peak_R    = (seg.max() - entry) / risk
-                close_R   = (dfi['close'].iloc[x] - entry) / risk
-            else:
-                seg       = dfi['low'].iloc[e:x+1].values
-                peak_R    = (entry - seg.min()) / risk
-                close_R   = (entry - dfi['close'].iloc[x]) / risk
-
-            peak_Rs.append(min(peak_R, 5.0))
-            close_Rs.append(close_R)
-
-        arr_peak  = np.array(peak_Rs)
-        arr_close = np.array(close_Rs)
-        sums = {
-            R: np.where(arr_peak>=R, float(R), arr_close).sum()
-            for R in range(1,6)
-        }
-        best_rrr = max(sums, key=sums.get)
-
-        # apply it
-        globals()['TP_PERCENTAGE'] = best_rrr * SL_PERCENTAGE
-        globals()['USE_TP']        = True
-
-        # restore after final backtest below
-    else:
-        best_rrr = None
-        old_tp, old_flag = TP_PERCENTAGE, USE_TP
-
-    # 5) final full-series backtest with RRR applied
-    _runtime_state['last_unfiltered_raw'] = raw_full.copy()
-    sig = parse_signals(raw_full, dfi['time'])
-    trades, metrics, eq_frac, rets, _ = backtest(dfi, sig)
-    if best_rrr is not None:
-        metrics['RRR'] = best_rrr
-
-    # restore globals
-    globals()['TP_PERCENTAGE'] = old_tp
-    globals()['USE_TP']        = old_flag
-
-
+    raw = filter_raw_signals(create_regime_signals(df, best_lbs, regimes), regimes)
+    sig = parse_signals(raw, dfi['time'])
+    trades, metrics, eq_frac, rets, _ = backtest(
+        dfi, sig, tp_by_bar=_regime_targets(regimes, best_rrrs))
     return trades, metrics, eq_frac, rets
 
 def optimize_regimes_sequential(is_df, config: Optional[Config] = None):
     """
     Sequential per-regime LB optimisation with coarse/fine search (and optional
-    RRR optimisation). Iterates over `REGIME_LABELS` in order; on phase k the
+    target search; each target is backtested with the other regimes held at
+    their current lookback and target). Iterates over `REGIME_LABELS` in order; on phase k the
     LB for label k is searched while LBs for labels 0..k-1 are held at their
     previously chosen values and labels k+1.. are held at DEFAULT_LB.
     The return values are::
@@ -2391,6 +2345,8 @@ def _optimize_regimes_sequential_impl(is_df):
 
     # Phase-by-phase search
     for reg in regs:
+        if not (regimes == reg).any():
+            continue                    # never seen in training: keep the defaults
         print(f" Phase: optimize {reg}")
 
         # helper to evaluate one lookback for this regime
@@ -2404,64 +2360,21 @@ def _optimize_regimes_sequential_impl(is_df):
             _runtime_state['last_unfiltered_raw'] = None
             sig = parse_signals(raw, dfi['time'])
 
-            # backtest (with or without RRR probe)
-            if OPTIMIZE_RRR:
-                old_tp, old_tp_flag = TP_PERCENTAGE, USE_TP
-                globals()['TP_PERCENTAGE'] = 5 * SL_PERCENTAGE
-                globals()['USE_TP']        = True
+            # backtest (once per target multiple when the target is searched)
+            best = None
+            for rrr in (REGIME_RRR_MULTIPLES if OPTIMIZE_RRR else (None,)):
+                tp = _regime_targets(regimes, {**best_rrrs, reg: rrr})
+                met = backtest(dfi, sig, tp_by_bar=tp)[1]
+                if best is None or met['ROI'] > best[1]['ROI']:
+                    best = rrr, met
+            rrr_used, met = best
+            if rrr_used is not None:
+                met['RRR'] = rrr_used
 
-                _runtime_state['last_unfiltered_raw'] = None
-                trades_p, _, _, _, _ = backtest(dfi, sig)
-
-                # collect peak/close R for this target regime
-                peak_Rs, close_Rs = [], []
-                for side, ent, exi, entry, exit_p, *_ in trades_p:
-                    if regimes.iloc[ent] != reg:
-                        continue
-                    risk = entry * SL_PERCENTAGE / 100.0
-                    is_long = (side == 'long') if LEGACY_SIDE_BUG else (side == 1)
-                    if is_long:
-                        seg = dfi['high'].iloc[ent:exi+1].values
-                        peak_Rs.append(min((seg.max() - entry) / risk, 5.0))
-                        close_Rs.append((exit_p - entry) / risk)
-                    else:
-                        seg = dfi['low'].iloc[ent:exi+1].values
-                        peak_Rs.append(min((entry - seg.min()) / risk, 5.0))
-                        close_Rs.append((entry - exit_p) / risk)
-
-                # choose best RRR if any trades
-                best_rrr_cand = None
-                if peak_Rs:
-                    arr_peak = np.array(peak_Rs)
-                    arr_close = np.array(close_Rs)
-                    sums = {
-                        r: np.where(arr_peak >= r, r, arr_close).sum()
-                        for r in range(1, 6)
-                    }
-                    best_rrr_cand = max(sums, key=sums.get)
-
-                # rerun backtest with chosen RRR
-                if best_rrr_cand is not None:
-                    globals()['TP_PERCENTAGE'] = best_rrr_cand * SL_PERCENTAGE
-                    globals()['USE_TP']        = True
-
-                _runtime_state['last_unfiltered_raw'] = None
-                trades, met, eq, rets, _ = backtest(dfi, sig)
-                if best_rrr_cand is not None:
-                    met['RRR'] = best_rrr_cand
-
-                # restore TP settings
-                globals()['TP_PERCENTAGE'] = old_tp
-                globals()['USE_TP']        = old_tp_flag
-
-                rrr_used = best_rrr_cand
-            else:
-                _runtime_state['last_unfiltered_raw'] = None
-                trades, met, eq, rets, _ = backtest(dfi, sig)
-                rrr_used = None
-
-            # skip too-few trades
+            # skip too-few trades and too-deep drawdowns
             if met['Trades'] < MIN_TRADES:
+                return None
+            if dd_constraint is not None and met['MaxDrawdown'] > dd_constraint:
                 return None
 
             # compute score (maximize)
@@ -2599,7 +2512,7 @@ def _classic_single_run_impl(df):
 
         # 2) IS backtest by regime
         tr_is_reg, met_is_reg, eq_is_reg, rets_is_reg = \
-            backtest_continuous_regime(is_df, best_lbs)
+            backtest_continuous_regime(is_df, best_lbs, best_rrrs)
         print("\nIS-regime backtest")
         prettyprint('IS-reg', met_is_reg)
 
@@ -2629,7 +2542,7 @@ def _classic_single_run_impl(df):
                     print(f"    {r}: {', '.join(dirs)}")
 
         # 4) OOS backtest by regime
-        tr_oos_reg, met_oos_reg, eq_oos_reg, rets_oos_reg = backtest_continuous_regime(oos_df, best_lbs)
+        tr_oos_reg, met_oos_reg, eq_oos_reg, rets_oos_reg = backtest_continuous_regime(oos_df, best_lbs, best_rrrs)
         print("\nOOS-regime backtest")
         if USE_OOS2:
             # split into first vs. second window
@@ -2660,10 +2573,9 @@ def _classic_single_run_impl(df):
                 export_trades(tr_oos_reg, oos_df, 'EMA-crossover-regime', 'LB-regime', 'OOS-reg', EXPORT_PATH, first_export)
 
         # 6) build equity for plotting
+        # 1) offset OOS so it starts where IS left off
+        eq_baseline_oos = eq_oos_reg + (eq_is_reg[-1] - 1)
         if PRINT_EQUITY_CURVE:
-            # 1) offset OOS so it starts where IS left off
-            offset = eq_is_reg[-1] - 1
-            eq_baseline_oos = eq_oos_reg + offset
             # 2) stitch IS + OOS into one curve
             eq_baseline = np.concatenate((eq_is_reg, eq_baseline_oos))
         else:
@@ -2675,6 +2587,7 @@ def _classic_single_run_impl(df):
         signals_cache['is_df']    = is_df
         signals_cache['oos_df']   = oos_df
         signals_cache['best_lbs'] = best_lbs
+        signals_cache['best_rrrs'] = best_rrrs
 
         # 7) compute trade-based splits
         split1 = len(eq_is_reg) - 1
@@ -2880,7 +2793,7 @@ def _classic_single_run_impl(df):
 
 
 # 11. WALK-FORWARD (only windows)
-def _run_wfo_window(is_df, oos_df, lb, window_tag, regimes_is, regimes_oos, rb_scenarios, export_is=False, best_lbs=None, rrr=None):
+def _run_wfo_window(is_df, oos_df, lb, window_tag, regimes_is, regimes_oos, rb_scenarios, export_is=False, best_lbs=None, rrr=None, best_rrrs=None):
     """
     Backtest a single WFO window (IS + OOS), optionally with robustness tweaks.
 
@@ -2891,7 +2804,8 @@ def _run_wfo_window(is_df, oos_df, lb, window_tag, regimes_is, regimes_oos, rb_s
     per-bar choice of LB inside the window changes.
 
     `rrr` is the target multiple chosen on the training bars; it applies to
-    every run of the window. `None` keeps the configured target.
+    every run of the window. `None` keeps the configured target. In regime
+    mode `best_rrrs` holds one multiple per regime instead.
     """
     use_regime = best_lbs is not None
 
@@ -2906,8 +2820,9 @@ def _run_wfo_window(is_df, oos_df, lb, window_tag, regimes_is, regimes_oos, rb_s
         sig = parse_signals(raw, dfi['time'])
         if drift:
             sig = drift_entries(sig)
+        tp = _regime_targets(regimes_seg, best_rrrs) if use_regime else None
         with _target(rrr):
-            res = backtest(dfi, sig)
+            res = backtest(dfi, sig, tp_by_bar=tp)
         if rrr is not None:
             res[1]['RRR'] = rrr
         return res
@@ -3114,12 +3029,13 @@ def _walk_forward_regime_path(df, met_is_baseline, eq_is_baseline, rb_scenarios)
         is_start_init = first_is_start
         is_df_init    = df.iloc[is_start_init:start_total].reset_index(drop=True)
         regimes_init  = regimes_full.iloc[is_start_init:start_total].reset_index(drop=True)
-        initial_lbs, _ = optimize_regimes_sequential(is_df_init)
+        initial_lbs, initial_rrrs = optimize_regimes_sequential(is_df_init)
         if initial_lbs and any(v is not None for v in initial_lbs.values()):
             dfi_init = compute_indicators(is_df_init, DEFAULT_LB)
             raw_init = create_regime_signals(is_df_init, initial_lbs, regimes_init)
             sig_init = parse_signals(raw_init, dfi_init['time'])
-            tr_init, _, _, rets_init, _ = backtest(dfi_init, sig_init)
+            tr_init, _, _, rets_init, _ = backtest(
+                dfi_init, sig_init, tp_by_bar=_regime_targets(regimes_init, initial_rrrs))
             evaluate_filters(tr_init, rets_init, regimes_init)
 
         while cur_start < n:
@@ -3129,7 +3045,7 @@ def _walk_forward_regime_path(df, met_is_baseline, eq_is_baseline, rb_scenarios)
             else:   # by trade-count
                 is_win_start_p = _wfo_is_start(cur_start, first_is_start)
                 is_df_p        = df.iloc[is_win_start_p:cur_start].reset_index(drop=True)
-                best_lbs_p, _  = optimize_regimes_sequential(is_df_p)
+                best_lbs_p, best_rrrs_p = optimize_regimes_sequential(is_df_p)
                 if not best_lbs_p or all(v is None for v in best_lbs_p.values()):
                     break
                 dfo_p     = df.iloc[cur_start:n].reset_index(drop=True)
@@ -3138,7 +3054,8 @@ def _walk_forward_regime_path(df, met_is_baseline, eq_is_baseline, rb_scenarios)
                 raw_p = create_regime_signals(dfo_p, best_lbs_p, regimes_p)
                 raw_p = filter_raw_signals(raw_p, regimes_p)
                 sig_p = parse_signals(raw_p, dfi_p['time'])
-                tr_p, _, _, _, _ = backtest(dfi_p, sig_p)
+                tr_p, _, _, _, _ = backtest(
+                    dfi_p, sig_p, tp_by_bar=_regime_targets(regimes_p, best_rrrs_p))
                 cur_end = _trade_window_end(cur_start, tr_p, n)
 
             # --- IS slice + per-regime optimisation -----------------------
@@ -3146,14 +3063,14 @@ def _walk_forward_regime_path(df, met_is_baseline, eq_is_baseline, rb_scenarios)
             is_df_roll   = df.iloc[is_win_start:cur_start].reset_index(drop=True)
             regimes_is   = regimes_full.iloc[is_win_start:cur_start].reset_index(drop=True)
 
-            best_lbs, _  = optimize_regimes_sequential(is_df_roll)
+            best_lbs, best_rrrs = optimize_regimes_sequential(is_df_roll)
             if not best_lbs or all(v is None for v in best_lbs.values()):
                 break
             if EMIT_OPT_SURFACE:
                 import backtester as _bt2
                 from backtester import opt_surface as _osf
                 _hdr = not os.path.exists(_osf._surface_path(EXPORT_PATH, _osf._resolve_format()))
-                _osf.emit_surface_regime(_bt2, is_df_roll, best_lbs,
+                _osf.emit_surface_regime(_bt2, is_df_roll, best_lbs, best_rrrs,
                                          f"{window_no:02d}", write_header=_hdr)
 
             # --- OOS slice with regime-rotated signals --------------------
@@ -3168,6 +3085,7 @@ def _walk_forward_regime_path(df, met_is_baseline, eq_is_baseline, rb_scenarios)
                 rb_scenarios=rb_scenarios,
                 export_is=(window_no == 1),
                 best_lbs=best_lbs,
+                best_rrrs=best_rrrs,
             )
             if eq_is_first is None:
                 eq_is_first = eq_is_window
@@ -3401,10 +3319,11 @@ def _apply_news_injection_impl():
     # === Regimesegmentation path ========================================
     else:
         best_lbs = signals_cache['best_lbs']
+        best_rrrs = signals_cache['best_rrrs']
         # IS
-        _, met_is_rb, eq_is_rb, _   = backtest_continuous_regime(is_df.copy(),  best_lbs)
+        _, met_is_rb, eq_is_rb, _   = backtest_continuous_regime(is_df.copy(),  best_lbs, best_rrrs)
         # OOS
-        _, met_oos_rb, eq_oos_rb, _ = backtest_continuous_regime(oos_df.copy(), best_lbs)
+        _, met_oos_rb, eq_oos_rb, _ = backtest_continuous_regime(oos_df.copy(), best_lbs, best_rrrs)
         eq_baseline_rb = np.concatenate((eq_is_rb, eq_oos_rb + (eq_is_rb[-1] - 1)))
 
     return {
@@ -3510,12 +3429,14 @@ def apply_combined_robustness(
         base_lbs = signals_cache['best_lbs'].copy()
         lbs_use  = base_lbs
         if variance:
-            lbs_use = {r: max(1, lb + rng.choice([-1, 1])) for r, lb in base_lbs.items()}
+            lbs_use = {r: lb if lb is None else max(1, lb + rng.choice([-1, 1]))
+                       for r, lb in base_lbs.items()}
+        best_rrrs = signals_cache['best_rrrs']
 
         # IS
-        _, met_is_rb, eq_is_rb, _   = backtest_continuous_regime(is_df.copy(),  lbs_use)
+        _, met_is_rb, eq_is_rb, _   = backtest_continuous_regime(is_df.copy(),  lbs_use, best_rrrs)
         # OOS
-        _, met_oos_rb, eq_oos_rb, _ = backtest_continuous_regime(oos_df.copy(), lbs_use)
+        _, met_oos_rb, eq_oos_rb, _ = backtest_continuous_regime(oos_df.copy(), lbs_use, best_rrrs)
 
     # 4) restore globals ----------------------------------------------------
     globals()['FEE_PCT']      = fee_old
