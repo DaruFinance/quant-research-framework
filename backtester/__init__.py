@@ -2296,6 +2296,7 @@ def _optimize_regimes_sequential_impl(is_df):
     raw_by_lb = {lb: _strategy_signals(is_df, lb)
                  for lb in {*lbs_candidates, DEFAULT_LB}}
 
+    trials = {}         # every distinct set of choices tried, for the overfitting report
     regs = list(REGIME_LABELS)
     best_lbs  = {r: DEFAULT_LB for r in regs}
     best_rrrs = {r: None       for r in regs}
@@ -2319,9 +2320,12 @@ def _optimize_regimes_sequential_impl(is_df):
 
             # backtest (once per target multiple when the target is searched)
             best = None
+            tried = {}
             for rrr in (REGIME_RRR_MULTIPLES if OPTIMIZE_RRR else (None,)):
-                tp = _regime_targets(regimes, {**best_rrrs, reg: rrr})
-                met = backtest(dfi, sig, tp_by_bar=tp)[1]
+                rrrs = {**best_rrrs, reg: rrr}
+                trades, met, _, rets, _ = backtest(dfi, sig, tp_by_bar=_regime_targets(regimes, rrrs))
+                if OVERFIT_REPORT:
+                    tried[tuple(temp_lbs.items()), tuple(rrrs.items())] = trades, rets
                 if best is None or met['ROI'] > best[1]['ROI']:
                     best = rrr, met
             rrr_used, met = best
@@ -2333,6 +2337,11 @@ def _optimize_regimes_sequential_impl(is_df):
                 return None
             if dd_constraint is not None and met['MaxDrawdown'] > dd_constraint:
                 return None
+
+            if OVERFIT_REPORT:
+                from backtester.dsr import sharpe_per_observation
+                for key, (trades, rets) in tried.items():
+                    trials[key] = sharpe_per_observation(rets), _bar_equity(dfi, trades, 0.0)
 
             # compute score (maximize)
             score = -met[OPT_METRIC] if OPT_METRIC == 'MaxDrawdown' else met[OPT_METRIC]
@@ -2373,6 +2382,12 @@ def _optimize_regimes_sequential_impl(is_df):
         rrr_info = f" | RRR={final_rrr}" if final_rrr is not None else ""
         print(f"{reg:>9} best LB = {final_lb} | {OPT_METRIC}: {final_met[OPT_METRIC]:.4f}{rrr_info}")
 
+    if trials:
+        # The report describes the first training window, so later windows
+        # do not replace it.
+        _runtime_state.setdefault('_first_regime_trials', (
+            [sharpe for sharpe, _ in trials.values()],
+            np.column_stack([equity for _, equity in trials.values()])))
     return best_lbs, best_rrrs
 signals_cache = {}
 
@@ -3566,6 +3581,7 @@ def _main_impl():
     if OVERFIT_REPORT:
         _runtime_state.pop('_last_trial_sharpes', None)
         _runtime_state.pop('_last_trial_equity', None)
+        _runtime_state.pop('_first_regime_trials', None)
 
     # 1) baseline run
     base = classic_single_run(df)
@@ -3614,6 +3630,9 @@ def _main_impl():
         # chosen Sharpe is recomputed FROM oos_rets inside emit() in the
         # Bailey-LdP mean/std convention (NOT the engine's scaled met_is).
         if OVERFIT_REPORT:
+            if USE_REGIME_SEG:      # the walk-forward used the regime search
+                _overfit_trials, _overfit_equity = _runtime_state.get(
+                    '_first_regime_trials', ([], None))
             from backtester import overfit_report
             overfit_report.emit(
                 trial_sharpes=_overfit_trials,

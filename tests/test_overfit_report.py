@@ -78,3 +78,27 @@ def test_cscv_matches_its_definition(seed):
     out = pbo.cscv(equity, S=8)
     assert out["n_splits"] == 70
     assert out["lambdas"] == pytest.approx(_slow_cscv(equity, 8), abs=1e-12)
+
+
+def test_regime_mode_reports_on_the_trials_of_the_regime_search(monkeypatch, tmp_path):
+    from backtester import overfit_report
+    df = make_df(3_000, seed=3)
+    csv = tmp_path / "bars.csv"
+    df.assign(time=df["time"].astype("int64") // 10**9).to_csv(csv, index=False)
+    for name, value in dict(
+        CSV_FILE=str(csv), EXPORT_PATH=str(tmp_path / "ledger.csv"), USE_REGIME_SEG=True,
+        BACKTEST_CANDLES=1_200, OOS_CANDLES=1_800, WFO_TRIGGER_VAL=600,
+        USE_WFO=True, OVERFIT_REPORT=True, ROBUSTNESS_SCENARIOS={"fee": ("FEE_SHOCK",)},
+    ).items():
+        monkeypatch.setattr(bt, name, value)
+    given = {}
+    monkeypatch.setattr(overfit_report, "emit", lambda **kw: given.update(kw))
+    bt.main()
+
+    bt._runtime_state.pop("_first_regime_trials")
+    first = bt.load_ohlc(str(csv)).iloc[:1_200].reset_index(drop=True)
+    bt.optimize_regimes_sequential(first)
+    sharpes, equity = bt._runtime_state["_first_regime_trials"]
+    assert equity.shape == (1_200, len(sharpes)) and len(sharpes) > 0
+    assert given["trial_sharpes"] == sharpes
+    np.testing.assert_array_equal(given["equity_matrix"], equity)
