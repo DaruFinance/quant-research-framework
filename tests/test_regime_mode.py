@@ -128,3 +128,25 @@ def test_drawdown_limit_applies_in_the_regime_search(monkeypatch):
     monkeypatch.setattr(bt, "dd_constraint", 0.0)
     lbs, _ = bt.optimize_regimes_sequential(make_df(1_200))
     assert set(lbs.values()) == {None}
+
+
+@pytest.mark.parametrize("wfo", [False, True])
+def test_the_lookback_stress_moves_every_label_the_same_way(monkeypatch, wfo):
+    lbs = {"Uptrend": 14, "Downtrend": 15, "Ranging": 16}
+    rrrs = dict.fromkeys(lbs, 3)
+    seen = []
+    real = bt.create_regime_signals
+    monkeypatch.setattr(bt, "create_regime_signals",
+                        lambda df, used, regimes: seen.append(dict(used)) or real(df, used, regimes))
+    monkeypatch.setattr(bt, "optimize_regimes_sequential", lambda *a, **k: (dict(lbs), dict(rrrs)))
+    monkeypatch.setattr(bt, "ROBUSTNESS_SCENARIOS", {"v": ("INDICATOR_VARIANCE",)})
+    df = make_df(2_400)
+    if wfo:
+        bt.walk_forward(df, None, np.array([1.0]))
+    else:
+        monkeypatch.setattr(bt, "USE_WFO", False)
+        bt.classic_single_run(df)
+        bt.run_robustness_tests()
+    moves = {tuple(used[r] - lbs[r] for r in lbs) for used in seen}
+    assert (0, 0, 0) in moves and len(moves) == 2
+    assert moves - {(0, 0, 0)} <= {(1, 1, 1), (-1, -1, -1)}

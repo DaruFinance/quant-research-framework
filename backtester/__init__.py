@@ -2816,7 +2816,9 @@ def _run_wfo_window(is_df, oos_df, lb, window_tag, regimes_is, regimes_oos, rb_s
         oos_work = inject_news_candles(oos_df.copy()) if news_on else oos_df
 
         if use_regime:
-            lb_rb_dict = {r: (max(1, v + rng.choice([-1, 1])) if (var_on and v is not None) else v)
+            # one move, shared by every label
+            offset     = rng.choice([-1, 1]) if var_on else 0
+            lb_rb_dict = {r: (max(1, v + offset) if v is not None else v)
                           for r, v in best_lbs.items()}
             lb_rb_tag = ",".join(f"{r}:{v}" for r, v in lb_rb_dict.items() if v is not None)
             try:
@@ -3385,7 +3387,8 @@ def apply_combined_robustness(
         base_lbs = signals_cache['best_lbs'].copy()
         lbs_use  = base_lbs
         if variance:
-            lbs_use = {r: lb if lb is None else max(1, lb + rng.choice([-1, 1]))
+            offset  = rng.choice([-1, 1])     # one move, shared by every label
+            lbs_use = {r: lb if lb is None else max(1, lb + offset)
                        for r, lb in base_lbs.items()}
         best_rrrs = signals_cache['best_rrrs']
 
