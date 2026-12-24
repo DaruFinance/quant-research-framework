@@ -1134,7 +1134,8 @@ def evaluate_filters(trades, rets, regimes=None):
     blocked_directions.clear()
     blocked_pairs.clear()
 
-    filt_reg = globals().get("FILTER_REGIMES", False)
+    trades = [("long" if t[0] == 1 else "short", *t[1:]) for t in trades]
+    filt_reg = globals().get("FILTER_REGIMES", False) and regimes is not None
     filt_dir = globals().get("FILTER_DIRECTIONS", False)
     if not (filt_reg or filt_dir):
         return  # nothing to do
@@ -1192,39 +1193,22 @@ def evaluate_filters(trades, rets, regimes=None):
             if tc > 50 and pf_ < 1:
                 blocked_pairs.setdefault(reg, set()).add(d)
 
-def filter_raw_signals(raw, regimes=None):
+def filter_signals(sig, regimes=None):
     """
-    Zeroout raw entries that fall into a blocked regime / direction,
-    but preserve the original raw in _runtime_state['last_unfiltered_raw']
-    so exits still fire.
+    Block entries in a blocked regime / direction. A blocked entry becomes
+    the exit of the opposite position (code 1 -> 4, code 3 -> 2), so the flip
+    still closes what is open and the strategy then stays flat.
     """
-    # Was: `global last_unfiltered_raw, blocked_regimes, ...`. blocked_*
-    # are read-only here (no rebind), and last_unfiltered_raw now lives
-    # in the _runtime_state dict so we can mutate without `global`.
-    _runtime_state['last_unfiltered_raw'] = raw.copy()
-
     if not (FILTER_REGIMES or FILTER_DIRECTIONS):
-        return raw
+        return sig
 
-    out = raw.copy()
-    for i, v in enumerate(raw):
-        if v == 0:
-            continue
-        side = 'long' if v == 1 else 'short'
-        reg  = regimes[i] if regimes is not None else None
-
-        # direction-wide blocks
-        if side in blocked_directions:
-            out[i] = 0
-            continue
-        # regime-wide blocks
-        if reg and reg in blocked_regimes:
-            out[i] = 0
-            continue
-        # perregime & direction blocks
-        if reg and reg in blocked_pairs and side in blocked_pairs[reg]:
-            out[i] = 0
-
+    out = sig.copy()
+    for i in np.flatnonzero((sig == 1) | (sig == 3)):
+        side = 'long' if sig[i] == 1 else 'short'
+        reg  = np.asarray(regimes)[i] if regimes is not None else None
+        if (side in blocked_directions or reg in blocked_regimes
+                or side in blocked_pairs.get(reg, ())):
+            out[i] = 4 if sig[i] == 1 else 2
     return out
 
 
@@ -2298,8 +2282,8 @@ def backtest_continuous_regime(df, best_lbs, best_rrrs=None):
     """
     dfi = compute_indicators(df, DEFAULT_LB)
     regimes = detect_regimes(dfi)
-    raw = filter_raw_signals(create_regime_signals(df, best_lbs, regimes), regimes)
-    sig = parse_signals(raw, dfi['time'])
+    raw = create_regime_signals(df, best_lbs, regimes)
+    sig = filter_signals(parse_signals(raw, dfi['time']), regimes)
     trades, metrics, eq_frac, rets, _ = backtest(
         dfi, sig, tp_by_bar=_regime_targets(regimes, best_rrrs))
     return trades, metrics, eq_frac, rets
@@ -2442,6 +2426,8 @@ def _classic_single_run_impl(df):
     m2r = None
 
     signals_cache['mode'] = 'classic'   # <-- add this
+    for blocked in (blocked_regimes, blocked_directions, blocked_pairs):
+        blocked.clear()                 # nothing is blocked before the IS run
 
     if os.path.exists(EXPORT_PATH):
         _safe_remove_trade_csv(EXPORT_PATH)
@@ -2641,9 +2627,9 @@ def _classic_single_run_impl(df):
 
         dfi_is_opt = compute_indicators(is_df, best_lb)
         raw_is_opt = create_raw_signals(dfi_is_opt, best_lb)
-        raw_is_opt = filter_raw_signals(raw_is_opt, None)
         sig_is_opt = parse_signals(raw_is_opt, dfi_is_opt['time'])
         tr_is_opt, met_is_opt, eq_is_opt, rets_is_opt, _ = backtest(dfi_is_opt, sig_is_opt)
+        evaluate_filters(tr_is_opt, rets_is_opt)     # directions to block from here on
 
         globals()['TP_PERCENTAGE'] = tp_old
         globals()['USE_TP']        = tp_flag_old
@@ -2656,8 +2642,7 @@ def _classic_single_run_impl(df):
 
         dfo_opt     = compute_indicators(oos_df, best_lb)
         raw_tmp     = create_raw_signals(dfo_opt, best_lb)
-        raw_tmp     = filter_raw_signals(raw_tmp, None)
-        sig_oos_opt = parse_signals(raw_tmp, dfo_opt['time'])
+        sig_oos_opt = filter_signals(parse_signals(raw_tmp, dfo_opt['time']))
         tr_oos_opt, met_oos_opt, eq_oos_opt, rets_oos_opt, _ = backtest(dfo_opt, sig_oos_opt)
         if best_rrr is not None:
             met_oos_opt['RRR'] = best_rrr
@@ -2816,8 +2801,7 @@ def _run_wfo_window(is_df, oos_df, lb, window_tag, regimes_is, regimes_oos, rb_s
         else:
             dfi = compute_indicators(df_seg.copy(), lb_use)
             raw = create_raw_signals(dfi, lb_use)
-        raw = filter_raw_signals(raw, regimes_seg)
-        sig = parse_signals(raw, dfi['time'])
+        sig = filter_signals(parse_signals(raw, dfi['time']), regimes_seg)
         if drift:
             sig = drift_entries(sig)
         tp = _regime_targets(regimes_seg, best_rrrs) if use_regime else None
@@ -3052,8 +3036,7 @@ def _walk_forward_regime_path(df, met_is_baseline, eq_is_baseline, rb_scenarios)
                 regimes_p = regimes_full.iloc[cur_start:n].reset_index(drop=True)
                 dfi_p = compute_indicators(dfo_p, DEFAULT_LB)
                 raw_p = create_regime_signals(dfo_p, best_lbs_p, regimes_p)
-                raw_p = filter_raw_signals(raw_p, regimes_p)
-                sig_p = parse_signals(raw_p, dfi_p['time'])
+                sig_p = filter_signals(parse_signals(raw_p, dfi_p['time']), regimes_p)
                 tr_p, _, _, _, _ = backtest(
                     dfi_p, sig_p, tp_by_bar=_regime_targets(regimes_p, best_rrrs_p))
                 cur_end = _trade_window_end(cur_start, tr_p, n)
@@ -3143,8 +3126,7 @@ def _walk_forward_default_path(df, met_is_baseline, eq_is_baseline, rb_scenarios
                 break
             dfo_tmp      = df.iloc[cur_start:n].reset_index(drop=True)
             raw_tmp      = create_raw_signals(compute_indicators(dfo_tmp, lb_roll), lb_roll)
-            raw_tmp      = filter_raw_signals(raw_tmp, None)          # just dirs
-            sig_tmp      = parse_signals(raw_tmp, dfo_tmp['time'])
+            sig_tmp      = filter_signals(parse_signals(raw_tmp, dfo_tmp['time']))
             with _target(met_roll.get('RRR')):
                 tr_tmp, _, _, _, _ = backtest(dfo_tmp, sig_tmp)
             cur_end = _trade_window_end(cur_start, tr_tmp, n)
@@ -3299,15 +3281,13 @@ def _apply_news_injection_impl():
         # IS
         dfi = compute_indicators(is_df.copy(), best_lb)
         raw = create_raw_signals(dfi, best_lb)
-        raw = filter_raw_signals(raw, None)
-        sig = parse_signals(raw, dfi['time'])
+        sig = filter_signals(parse_signals(raw, dfi['time']))
         _, met_is_rb, eq_is_rb, _, _ = backtest(dfi, sig)
 
         # OOS
         dfo = compute_indicators(oos_df.copy(), best_lb)
         raw = create_raw_signals(dfo, best_lb)
-        raw = filter_raw_signals(raw, None)
-        sig = parse_signals(raw, dfo['time'])
+        sig = filter_signals(parse_signals(raw, dfo['time']))
         _, met_oos_rb, eq_oos_rb, _, _ = backtest(dfo, sig)
 
         eq_baseline_rb = np.concatenate((eq_is_rb, eq_oos_rb + (eq_is_rb[-1] - 1)))
@@ -3408,16 +3388,14 @@ def apply_combined_robustness(
 
         # ---------- IS -----------------------------------------------
         dfi = compute_indicators(is_df.copy(), lb_use)
-        raw = filter_raw_signals(create_raw_signals(dfi, lb_use), None)
-        sig = parse_signals(raw, dfi['time'])
+        sig = filter_signals(parse_signals(create_raw_signals(dfi, lb_use), dfi['time']))
         if drift:
             sig = drift_entries(sig)
         _, met_is_rb, eq_is_rb, _, _ = backtest(dfi, sig)
 
         # ---------- OOS ----------------------------------------------
         dfo = compute_indicators(oos_df.copy(), lb_use)
-        raw = filter_raw_signals(create_raw_signals(dfo, lb_use), None)
-        sig = parse_signals(raw, dfo['time'])
+        sig = filter_signals(parse_signals(create_raw_signals(dfo, lb_use), dfo['time']))
         if drift:
             sig = drift_entries(sig)
         _, met_oos_rb, eq_oos_rb, _, _ = backtest(dfo, sig)
