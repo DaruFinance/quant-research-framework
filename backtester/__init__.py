@@ -1951,6 +1951,41 @@ def backtest(df, raw_sig, carry_in=None):
     return trades, metrics, eq_frac, rets, None
 
 
+RRR_MULTIPLES = range(1, 4)     # targets tried, as multiples of the stop
+
+
+@contextmanager
+def _target(rrr):
+    """Run the body with the profit target at `rrr` times the stop.
+    `None` keeps the configured target."""
+    if rrr is None:
+        yield
+        return
+    g = globals()
+    old = TP_PERCENTAGE, USE_TP
+    g['TP_PERCENTAGE'], g['USE_TP'] = rrr * SL_PERCENTAGE, True
+    try:
+        yield
+    finally:
+        g['TP_PERCENTAGE'], g['USE_TP'] = old
+
+
+def _search_target(dfi, sig, multiples=RRR_MULTIPLES):
+    """Backtest each target multiple and keep the one with the highest net
+    result, all costs included. The smallest multiple wins a tie.
+
+    Returns (rrr, its backtest() result, {rrr: trade returns})."""
+    best_rrr, best, returns = None, None, {}
+    for rrr in multiples:
+        with _target(rrr):
+            res = backtest(dfi, sig)
+        returns[rrr] = res[3]
+        if best is None or res[1]['ROI'] > best[1]['ROI']:
+            best_rrr, best = rrr, res
+    best[1]['RRR'] = best_rrr
+    return best_rrr, best, returns
+
+
 # 6. OPTIMISER  now with Smart Optimization support
 # 6. OPTIMISER  now with Smart Optimization support (patched for WFO)
 def optimiser(df, lb_range, metric, min_trades, config: Optional[Config] = None):
@@ -1988,61 +2023,12 @@ def _optimiser_impl(df, lb_range, metric, min_trades):
         _runtime_state['last_unfiltered_raw'] = raw.copy()
         sig = parse_signals(raw, dfi['time'])
 
-        # 2) Backtest (with or without RRR optimisation)
-        if not OPTIMIZE_RRR:
-            _, met, _, trial_returns, _ = backtest(dfi, sig)
+        # 2) Backtest, once per target multiple when the target is searched
+        if OPTIMIZE_RRR:
+            _, (_, met, _, _, _), returns_by_rrr = _search_target(dfi, sig)
         else:
-            # --- quick probe at fixed 5 R ---
-            old_tp, old_tp_flag = TP_PERCENTAGE, USE_TP
-            globals()['TP_PERCENTAGE'] = 5 * SL_PERCENTAGE
-            globals()['USE_TP']        = True
-
-            _runtime_state['last_unfiltered_raw'] = raw.copy()
-            trades_probe, _, _, _, _ = backtest(dfi, sig)
-
-            # compute peak and close R multiples
-            peak_Rs, close_Rs = [], []
-            for side, e, x, *_ in trades_probe:
-                entry_price = dfi['close'].iloc[e]
-                risk = entry_price * SL_PERCENTAGE / 100.0
-
-                # NOTE: pre-v0.2.5 used `side == 'long'`, which compared int8
-                # against a str and always took the else branch. Default now is
-                # the corrected `side == 1` test; LEGACY_SIDE_BUG=True reverts.
-                is_long = (side == 'long') if LEGACY_SIDE_BUG else (side == 1)
-                if is_long:
-                    high_slice = dfi['high'].iloc[e:x+1].values
-                    peak_R = (high_slice.max() - entry_price) / risk
-                    close_R = (dfi['close'].iloc[x] - entry_price) / risk
-                else:  # short
-                    low_slice = dfi['low'].iloc[e:x+1].values
-                    peak_R = (entry_price - low_slice.min()) / risk
-                    close_R = (entry_price - dfi['close'].iloc[x]) / risk
-
-                peak_Rs.append(min(peak_R, 3.0))
-                close_Rs.append(close_R)
-
-            peak_Rs = np.array(peak_Rs, dtype=float)
-            close_Rs = np.array(close_Rs, dtype=float)
-
-            # sum R for each candidate R_target
-            sum_R_for_candidates = {
-                R_target: np.where(peak_Rs >= R_target, R_target, close_Rs).sum()
-                for R_target in range(1, 4)
-            }
-
-            # pick best RRR
-            best_rrr = max(sum_R_for_candidates, key=sum_R_for_candidates.get)
-
-            # re-run with optimal TP
-            globals()['TP_PERCENTAGE'] = best_rrr * SL_PERCENTAGE
-            _runtime_state['last_unfiltered_raw'] = raw.copy()
             _, met, _, trial_returns, _ = backtest(dfi, sig)
-            met['RRR'] = best_rrr
-
-            # restore TP settings
-            globals()['TP_PERCENTAGE'] = old_tp
-            globals()['USE_TP']        = old_tp_flag
+            returns_by_rrr = {None: trial_returns}
 
         # 3) filter by minimum trades
         if met['Trades'] < min_trades:
@@ -2059,7 +2045,8 @@ def _optimiser_impl(df, lb_range, metric, min_trades):
         eval_cache[lb] = (val, lb, met)
         if OVERFIT_REPORT:
             from backtester.dsr import sharpe_per_observation
-            trial_observation_sharpes[lb] = sharpe_per_observation(trial_returns)
+            for rrr, trial_returns in returns_by_rrr.items():
+                trial_observation_sharpes[lb, rrr] = sharpe_per_observation(trial_returns)
         return eval_cache[lb]
 
     # Build list of all lookbacks and coarse subset
@@ -2120,9 +2107,9 @@ def _optimiser_impl(df, lb_range, metric, min_trades):
                 break
 
     # --- opt-in side-channel: capture the distinct trial Sharpes ---
-    # eval_cache maps each EVALUATED lookback -> (val, lb, met). The set of
-    # distinct lookbacks IS the "strategies tried" set for this single IS
-    # optimisation: window-count-free (effective-trials discipline). Pure
+    # Every (lookback, target multiple) pair that was backtested is one
+    # strategy tried in this single IS optimisation: window-count-free
+    # (effective-trials discipline). Pure
     # write to the scratch dict; no return value, printed line, or
     # control-flow change. Gated so default runs are inert.
     if OVERFIT_REPORT:

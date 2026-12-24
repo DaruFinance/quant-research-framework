@@ -60,7 +60,7 @@ def _sharpe_mode(bt) -> str:
 
 
 def _eval_cell_classic(bt, df, lb: int, sl_cell: float):
-    """Mirror of _optimiser_impl._evaluate (__init__.py:1697-1776) for one
+    """Mirror of _optimiser_impl._evaluate for one
     (lb, sl) cell, with `sl_cell` substituted for SL_PERCENTAGE (sweeps the real
     stop). Python's SL_PERCENTAGE/TP_PERCENTAGE/USE_TP are module globals; we
     save/restore them in a try/finally so a mid-cell raise cannot leak a
@@ -79,38 +79,8 @@ def _eval_cell_classic(bt, df, lb: int, sl_cell: float):
             _, met, _, _, _ = bt.backtest(dfi, sig)
             return met, 0
 
-        g['TP_PERCENTAGE'] = 5 * sl_cell
-        g['USE_TP'] = True
-        bt._runtime_state['last_unfiltered_raw'] = raw.copy()
-        trades_probe, _, _, _, _ = bt.backtest(dfi, sig)
-
-        peak_Rs, close_Rs = [], []
-        for side, e, x, *_ in trades_probe:
-            entry_price = dfi['close'].iloc[e]
-            risk = entry_price * sl_cell / 100.0
-            if risk == 0.0:
-                continue
-            is_long = (side == 'long') if bt.LEGACY_SIDE_BUG else (side == 1)
-            if is_long:
-                peak_R = (dfi['high'].iloc[e:x + 1].values.max() - entry_price) / risk
-                close_R = (dfi['close'].iloc[x] - entry_price) / risk
-            else:
-                peak_R = (entry_price - dfi['low'].iloc[e:x + 1].values.min()) / risk
-                close_R = (entry_price - dfi['close'].iloc[x]) / risk
-            peak_Rs.append(min(peak_R, 3.0))
-            close_Rs.append(close_R)
-
-        if peak_Rs:
-            arr_p, arr_c = np.array(peak_Rs), np.array(close_Rs)
-            sums = {R: np.where(arr_p >= R, R, arr_c).sum() for R in range(1, 4)}
-            best_rrr = int(max(sums, key=sums.get))
-        else:
-            best_rrr = 1
-        g['TP_PERCENTAGE'] = best_rrr * sl_cell
-        bt._runtime_state['last_unfiltered_raw'] = raw.copy()
-        _, met, _, _, _ = bt.backtest(dfi, sig)
-        met['RRR'] = best_rrr
-        return met, best_rrr
+        rrr, (_, met, _, _, _), _ = bt._search_target(dfi, sig)
+        return met, rrr
     finally:
         g['TP_PERCENTAGE'], g['USE_TP'], g['SL_PERCENTAGE'] = old_tp, old_tp_flag, old_sl
 
