@@ -254,7 +254,8 @@ def test_trade_count_windows_end_only_when_the_count_is_reached(monkeypatch, tmp
         part = df.iloc[test].reset_index(drop=True)
         dfi = bt.compute_indicators(part, 50)
         sig = bt.parse_signals(bt.create_raw_signals(dfi, 50), dfi["time"])
-        counts.append(len(bt.backtest(dfi, sig)[0]))
+        with bt.with_config(bt.Config(**settings)):   # the settings of the walk
+            counts.append(len(bt.backtest(dfi, sig)[0]))
     assert len(counts) > 2
     assert all(c == 25 for c in counts[:-1])
     assert counts[-1] <= 25
