@@ -65,7 +65,8 @@ def emit(
                     The chosen Sharpe is recomputed FROM THIS series.
     sharpe_mode   : the engine's SHARPE_MODE that produced trial_sharpes;
                     used to identify a different optimisation objective.
-    equity_matrix : (T, N) OOS-equity matrix for PBO/CSCV; None -> skip.
+    equity_matrix : (T, N) per-bar equity of the N trials for PBO/CSCV;
+                    None -> skip.
     pbo_S         : CSCV fold count (default 16, the paper value).
     sr_benchmark  : benchmark mean/sample_std for PSR/MinTRL, in the same
                     observation unit as trial_sharpes and oos_returns.

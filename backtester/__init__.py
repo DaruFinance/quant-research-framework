@@ -1798,6 +1798,26 @@ def _backtest_numba_core(o, h, l, c, sig,
     return trades, metrics_tuple, eq_frac, rets, None
 
 
+def _bar_equity(df, trades, start):
+    """Equity at every bar: `start`, plus the PnL of closed trades, plus the
+    open position marked at the bar's close."""
+    n = len(df)
+    realized = np.zeros(n)
+    unreal = np.zeros(n)
+    if not trades:
+        return start + realized
+    close = df["close"].to_numpy(dtype=float)
+    for side, ent, exi, ep, xp, qty, pnl, *_ in trades:   # trades carry extra cost/panel fields; only the first 7 are used here
+        e, x = int(ent), int(exi)
+        if x < e:
+            continue
+        if x < n:
+            realized[x:] += pnl
+        d = 1.0 if side == 1 else -1.0
+        unreal[e:x] = d * qty * (close[e:x] - ep)
+    return start + realized + unreal
+
+
 def _bar_based_sharpe(df, trades, use_forex, account_size):
     """Standard calendar-time Sharpe on the per-bar mark-to-market equity curve.
 
@@ -1811,23 +1831,10 @@ def _bar_based_sharpe(df, trades, use_forex, account_size):
     n = len(df)
     if n < 3 or not trades:
         return 0.0
-    close = df["close"].to_numpy(dtype=float)
-    realized = np.zeros(n)
-    unreal = np.zeros(n)
-    for side, ent, exi, ep, xp, qty, pnl, *_ in trades:   # trades carry extra cost/panel fields; bar-Sharpe uses the first 7
-        e, x = int(ent), int(exi)
-        if x < e:
-            continue
-        if x < n:
-            realized[x:] += pnl
-        d = 1.0 if side == 1 else -1.0
-        for i in range(e, min(x, n)):
-            unreal[i] = d * qty * (close[i] - ep)
     if use_forex:
-        bar_eq = realized + unreal               # R-units around 0
-        ret = np.diff(bar_eq)                     # additive R increments
+        ret = np.diff(_bar_equity(df, trades, 0.0))   # additive R increments
     else:
-        bar_eq = account_size + realized + unreal
+        bar_eq = _bar_equity(df, trades, account_size)
         ret = np.diff(bar_eq) / bar_eq[:-1]       # compounding (pct-change)
     ret = ret[np.isfinite(ret)]
     if ret.size < 2 or ret.std() <= 0:
@@ -1934,16 +1941,16 @@ def _search_target(dfi, sig, multiples=RRR_MULTIPLES):
     """Backtest each target multiple and keep the one with the highest net
     result, all costs included. The smallest multiple wins a tie.
 
-    Returns (rrr, its backtest() result, {rrr: trade returns})."""
-    best_rrr, best, returns = None, None, {}
+    Returns (rrr, its backtest() result, {rrr: backtest() result})."""
+    best_rrr, best, tried = None, None, {}
     for rrr in multiples:
         with _target(rrr):
             res = backtest(dfi, sig)
-        returns[rrr] = res[3]
+        tried[rrr] = res
         if best is None or res[1]['ROI'] > best[1]['ROI']:
             best_rrr, best = rrr, res
     best[1]['RRR'] = best_rrr
-    return best_rrr, best, returns
+    return best_rrr, best, tried
 
 
 # 6. OPTIMISER  now with Smart Optimization support
@@ -1971,6 +1978,7 @@ def _optimiser_impl(df, lb_range, metric, min_trades):
     # so we can mutate without `global`. See _runtime_state docstring.
     eval_cache = {}
     trial_observation_sharpes = {}
+    trial_equity = {}
 
     # Helper to evaluate a single lookback
     def _evaluate(lb):
@@ -1985,10 +1993,10 @@ def _optimiser_impl(df, lb_range, metric, min_trades):
 
         # 2) Backtest, once per target multiple when the target is searched
         if OPTIMIZE_RRR:
-            _, (_, met, _, _, _), returns_by_rrr = _search_target(dfi, sig)
+            _, (_, met, _, _, _), tried = _search_target(dfi, sig)
         else:
-            _, met, _, trial_returns, _ = backtest(dfi, sig)
-            returns_by_rrr = {None: trial_returns}
+            tried = {None: backtest(dfi, sig)}
+            met = tried[None][1]
 
         # 3) filter by minimum trades
         if met['Trades'] < min_trades:
@@ -2005,8 +2013,9 @@ def _optimiser_impl(df, lb_range, metric, min_trades):
         eval_cache[lb] = (val, lb, met)
         if OVERFIT_REPORT:
             from backtester.dsr import sharpe_per_observation
-            for rrr, trial_returns in returns_by_rrr.items():
+            for rrr, (trades, _, _, trial_returns, _) in tried.items():
                 trial_observation_sharpes[lb, rrr] = sharpe_per_observation(trial_returns)
+                trial_equity[lb, rrr] = _bar_equity(dfi, trades, 0.0)
         return eval_cache[lb]
 
     # Build list of all lookbacks and coarse subset
@@ -2077,6 +2086,8 @@ def _optimiser_impl(df, lb_range, metric, min_trades):
         # bar Sharpe. Diagnostics always use mean/std of each trial's own
         # trade returns, matching the chosen pooled OOS observations.
         _runtime_state['_last_trial_sharpes'] = list(trial_observation_sharpes.values())
+        # (bars, trials) for PBO, from the same trials on the same IS bars.
+        _runtime_state['_last_trial_equity'] = np.column_stack(list(trial_equity.values()))
 
     return selected[1], selected[2]
 
@@ -3537,6 +3548,7 @@ def _main_impl():
     # instead of stale-N.
     if OVERFIT_REPORT:
         _runtime_state.pop('_last_trial_sharpes', None)
+        _runtime_state.pop('_last_trial_equity', None)
 
     # 1) baseline run
     base = classic_single_run(df)
@@ -3545,6 +3557,7 @@ def _main_impl():
     # overwrite the side-channel. Canonical "strategies tried" set.
     _overfit_trials = list(_runtime_state.get('_last_trial_sharpes', [])) \
         if OVERFIT_REPORT else []
+    _overfit_equity = _runtime_state.get('_last_trial_equity')
     signals_cache['df'] = df.copy()
 
     # 1.a) print baseline metrics
@@ -3589,7 +3602,7 @@ def _main_impl():
                 trial_sharpes=_overfit_trials,
                 oos_returns=oos_rets,
                 sharpe_mode=SHARPE_MODE,
-                equity_matrix=_runtime_state.get('_overfit_equity_matrix'),
+                equity_matrix=_overfit_equity,
             )
         # Plot baseline and WFO + robustness
         if PRINT_EQUITY_CURVE:

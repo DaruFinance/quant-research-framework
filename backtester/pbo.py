@@ -43,18 +43,6 @@ import math
 import numpy as np
 
 
-def _sharpe(returns: np.ndarray) -> float:
-    """Per-bar Sharpe with safe handling of degenerate inputs."""
-    r = np.asarray(returns, dtype=float)
-    r = r[np.isfinite(r)]
-    if r.size < 2:
-        return 0.0
-    sd = float(r.std(ddof=1))
-    if sd <= 0.0:
-        return 0.0
-    return float(r.mean() / sd) * math.sqrt(r.size)
-
-
 def _warn_small_S(S: int, N: int, T: int) -> None:
     """RuntimeWarning if (S, N, T) is small enough to mis-classify
     one-shot ex-post-best overfitting (the documented "miss" mode of
@@ -125,34 +113,37 @@ def cscv(equity_matrix: np.ndarray, S: int = 16) -> dict:
     edges = np.linspace(0, T, S + 1, dtype=int)
     folds = [(edges[k], edges[k + 1]) for k in range(S)]
 
-    half = S // 2
-    fold_indices = list(range(S))
+    # Per-fold sums are enough for the Sharpe of any union of folds.
+    ok = np.isfinite(rets)
+    rets = np.where(ok, rets, 0.0)
+    counts, sums, squares = (
+        np.array([x[a:b].sum(axis=0) for a, b in folds], dtype=float)
+        for x in (ok, rets, rets ** 2))
+
+    def _sharpes(picked):
+        """Mean / std (ddof=1) * sqrt(n) of every column; 0 if degenerate."""
+        n = counts[picked].sum(axis=0)
+        few = n < 2
+        n = np.where(few, 2.0, n)
+        mean = sums[picked].sum(axis=0) / n
+        square = squares[picked].sum(axis=0) / n
+        var = (square - mean ** 2) * n / (n - 1)
+        flat = few | (var <= 1e-12 * square)   # rounding of a constant series
+        return np.where(flat, 0.0, mean / np.sqrt(np.where(flat, 1.0, var)) * np.sqrt(n))
 
     lambdas = []
-    for c in combinations(fold_indices, half):
-        mask_in = np.zeros(T, dtype=bool)
-        for k in c:
-            a, b = folds[k]
-            mask_in[a:b] = True
-        mask_out = ~mask_in
-
-        sr_in  = np.array([_sharpe(rets[mask_in, n])  for n in range(N)])
-        sr_out = np.array([_sharpe(rets[mask_out, n]) for n in range(N)])
+    for c in combinations(range(S), S // 2):
+        picked = np.zeros(S, dtype=bool)
+        picked[list(c)] = True
+        sr_in, sr_out = _sharpes(picked), _sharpes(~picked)
 
         n_star = int(np.argmax(sr_in))
         # OOS rank of n*: 1 = lowest, N = highest. ties broken by index.
-        order = np.argsort(sr_out, kind="stable")
-        rank = np.empty(N, dtype=int)
-        rank[order] = np.arange(1, N + 1)
-        r_out = int(rank[n_star])
+        r_out = int(1 + (sr_out < sr_out[n_star]).sum()
+                    + (sr_out[:n_star] == sr_out[n_star]).sum())
 
-        # logit transform. Clip to avoid divide-by-zero at the extremes.
-        denom = N + 1 - r_out
-        if denom <= 0 or r_out <= 0:
-            lam = math.copysign(20.0, r_out - (N + 1) / 2.0)
-        else:
-            lam = math.log(r_out / denom)
-        lambdas.append(lam)
+        # logit transform; 1 <= r_out <= N keeps it finite
+        lambdas.append(math.log(r_out / (N + 1 - r_out)))
 
     lambdas = np.asarray(lambdas)
     pbo = float((lambdas <= 0.0).mean())
