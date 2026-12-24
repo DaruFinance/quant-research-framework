@@ -1682,15 +1682,14 @@ def _backtest_numba_core(o, h, l, c, sig,
                 sl_pr = entry_price * (1 - sl_perc/100) if open_pos==1 else entry_price * (1 + sl_perc/100)
                 tp_pr = entry_price * (1 + tp_perc/100) if open_pos==1 else entry_price * (1 - tp_perc/100)
 
-            hit_sl = (l[idx] <= sl_pr) if open_pos==1 else (h[idx] >= sl_pr)
-            hit_tp = (h[idx] >= tp_pr) if open_pos==1 else (l[idx] <= tp_pr)
-            if hit_sl and hit_tp:          # mutually exclusive
-                hit_tp = False
+            hit_sl = use_sl and ((l[idx] <= sl_pr) if open_pos==1 else (h[idx] >= sl_pr))
+            hit_tp = use_tp and ((h[idx] >= tp_pr) if open_pos==1 else (l[idx] <= tp_pr))
 
+            # Both levels inside one bar: the order is unknown, so the stop wins.
             is_sl_hit = None
-            if use_sl and hit_sl:
+            if hit_sl:
                 is_sl_hit = True
-            elif use_tp and hit_tp:
+            elif hit_tp:
                 is_sl_hit = False
 
             if is_sl_hit is not None:

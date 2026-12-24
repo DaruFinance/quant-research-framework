@@ -127,3 +127,24 @@ def test_funding_reaches_equity_once_when_a_stop_closes_the_trade():
     trades, metrics, _, rets = _run(bars, {1: LONG})
     assert trades[0][11] > 0
     assert metrics["ROI"] == pytest.approx(sum(rets), abs=1e-12)
+
+
+# --- a disabled stop has no effect -----------------------------------------
+@pytest.mark.parametrize("code,wide,side", [
+    (LONG, (100.0, 104.0, 98.0, 100.0), 1),
+    (SHORT, (100.0, 102.0, 96.0, 100.0), -1),
+])
+def test_target_fills_when_the_bar_also_touches_a_disabled_stop(
+        monkeypatch, code, wide, side):
+    monkeypatch.setattr(bt, "USE_SL", False)
+    entry = 100.0 * (1 + side * SLIP)
+    trades, *_ = _run([FLAT, FLAT, wide, FLAT, FLAT], {1: code})
+    assert trades[0][2] == 2
+    assert trades[0][4] == pytest.approx(
+        entry * (1 + side * 0.03) * (1 - side * SLIP), rel=1e-12)
+
+
+def test_stop_wins_when_one_bar_touches_both_levels():
+    entry = 100.0 * (1 + SLIP)
+    trades, *_ = _run([FLAT, FLAT, (100.0, 104.0, 98.0, 100.0), FLAT], {1: LONG})
+    assert trades[0][4] == pytest.approx(entry * 0.99 * (1 - SLIP), rel=1e-12)
