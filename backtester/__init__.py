@@ -1100,19 +1100,34 @@ def detect_regimes(df: pd.DataFrame) -> pd.Series:
 
 def create_regime_signals(df, best_lbs, regimes):
     """
-    Create raw regime-aware EMA signals.
-    The slow EMA is selected per bar from best_lbs[regime].
-    The output is +1/-1 on each bar; parse_signals() applies flip logic.
+    Raw signals of the user's strategy with a lookback per regime.
+
+    `create_raw_signals` runs once per distinct lookback in `best_lbs`, and
+    each bar takes the signal of its own regime's lookback. Bars of a regime
+    without a lookback get 0 (hold).
     """
-    ema20 = df['EMA_20'].shift(1)
-    raw   = np.zeros(len(df), dtype=np.int8)
+    return _pick_by_regime(
+        {lb: _strategy_signals(df, lb) for lb in _lookbacks(best_lbs)},
+        best_lbs, regimes)
 
-    for i, reg in enumerate(regimes):
-        lb   = best_lbs[reg]
-        slow = df[f'EMA_{lb}'].shift(1).iat[i]
-        raw[i] = 1 if ema20.iat[i] > slow else -1
 
+def _lookbacks(best_lbs):
+    return sorted({lb for lb in best_lbs.values() if lb is not None})
+
+
+def _strategy_signals(df, lb):
+    return np.asarray(create_raw_signals(compute_indicators(df, lb), lb))
+
+
+def _pick_by_regime(raw_by_lb, best_lbs, regimes):
+    labels = np.asarray(regimes)
+    raw = np.zeros(len(labels), dtype=np.int8)
+    for reg, lb in best_lbs.items():
+        if lb is not None:
+            mask = labels == reg
+            raw[mask] = raw_by_lb[lb][mask]
     return raw
+
 
 def evaluate_filters(trades, rets, regimes=None):
     """
@@ -2263,153 +2278,19 @@ def export_trades(trades, df, strat, window, sample, path, write_header):
     _safe_append_or_write_trade_csv(df_export, path, write_header)
 
 
-def optimise_regime_full(df_full, regimes, target_regime, current_lbs,
-                         lb_range, metric, min_trades):
-    """
-    Two-stage regime optimiser:
-      1) Coarse search in steps of 2 over lb_range for target_regime,
-         holding other regimes at current_lbs.
-      2) Pick best coarse lookback, then fine-tune by testing
-         best_lb - 1 and best_lb + 1.
-      3) Return the best (lb, rrr, metrics) tuple.
-    """
-    import math
-    # Was: `global last_unfiltered_raw`. Moved to _runtime_state.
-
-    # helper: run one candidate lookback and return (val, lb, rrr, met) or None
-    def _evaluate(lb):
-        # 1) set candidate look-backs
-        cand_lbs = current_lbs.copy()
-        cand_lbs[target_regime] = lb
-
-        # 2) generate raw signals and parse
-        base = compute_indicators(df_full.copy(), DEFAULT_LB) if 'EMA_20' not in df_full else df_full.copy()
-        raw = create_regime_signals(base, cand_lbs, regimes)
-        _runtime_state['last_unfiltered_raw'] = raw.copy()
-        sig = parse_signals(raw, df_full['time'])
-
-        # 3) backtest (with or without RRR probe)
-        if not OPTIMIZE_RRR:
-            _, met, _, _, _ = backtest(base, sig)
-            rrr_used = None
-        else:
-            # probe at 5R
-            tp_old, flag_old = TP_PERCENTAGE, USE_TP
-            globals()['TP_PERCENTAGE'], globals()['USE_TP'] = 5 * SL_PERCENTAGE, True
-            trades_p, _, _, _, _ = backtest(base, sig)
-
-            # collect peak/close only for target_regime entries
-            peak_Rs, close_Rs = [], []
-            for side, ent, exi, *_ in trades_p:
-                if regimes.iloc[ent] != target_regime:
-                    continue
-                entry = base['close'].iloc[ent]
-                risk = entry * SL_PERCENTAGE / 100.0
-                is_long = (side == 'long') if LEGACY_SIDE_BUG else (side == 1)
-                if is_long:
-                    peak = base['high'].iloc[ent:exi+1].max()
-                    close = base['close'].iloc[exi]
-                    peak_Rs.append(min((peak - entry) / risk, 5.0))
-                    close_Rs.append((close - entry) / risk)
-                else:
-                    trough = base['low'].iloc[ent:exi+1].min()
-                    close = base['close'].iloc[exi]
-                    peak_Rs.append(min((entry - trough) / risk, 5.0))
-                    close_Rs.append((entry - close) / risk)
-
-            # choose best RRR if we have any trades
-            best_rrr_cand = None
-            if peak_Rs:
-                sums = {
-                    r: np.where(np.array(peak_Rs) >= r, r, close_Rs).sum()
-                    for r in range(1, 6)
-                }
-                best_rrr_cand = max(sums, key=sums.get)
-
-            # rerun full backtest with candidate RRR
-            if best_rrr_cand is not None:
-                globals()['TP_PERCENTAGE'], globals()['USE_TP'] = best_rrr_cand * SL_PERCENTAGE, True
-            _, met, _, _, _ = backtest(base, sig)
-            rrr_used = best_rrr_cand
-            if best_rrr_cand is not None:
-                met['RRR'] = best_rrr_cand
-
-            # restore TP settings
-            globals()['TP_PERCENTAGE'], globals()['USE_TP'] = tp_old, flag_old
-
-        # 4) filter by minimum trades
-        if met['Trades'] < min_trades:
-            return None
-
-        # 5) Drawdown constraint
-        if dd_constraint is not None and met['MaxDrawdown'] > dd_constraint:
-            return None
-
-        # 6) Compute value
-        val = -met[metric] if metric == 'MaxDrawdown' else met[metric]
-        return val, lb, met
-
-    # build full and coarse lookback lists
-    all_lbs = list(lb_range)
-    coarse_lbs = all_lbs[::2]
-
-    # Coarse pass
-    coarse_results = [res for lb in coarse_lbs if (res := _evaluate(lb)) is not None]
-
-
-    # Fallback if none
-    if not coarse_results:
-        raw_lb = current_lbs[target_regime]
-        print(f"No lookback for {target_regime} meets drawdown  {DRAWDOWN_CONSTRAINT}, using raw LB {raw_lb}")
-        # Recompute metrics at raw_lb
-        base = (compute_indicators(df_full.copy(), DEFAULT_LB)
-                if 'EMA_20' not in df_full else df_full.copy())
-        raw = create_regime_signals(base, current_lbs, regimes)
-        sig = parse_signals(raw, df_full['time'])
-        _, met_raw, *_ = backtest(base, sig)
-        return raw_lb, None, met_raw
-
-
-    # sort by val descending
-    coarse_results.sort(key=lambda x: x[0], reverse=True)
-    best_val, best_lb, best_rrr, best_met = coarse_results[0]
-
-    # 2) Fine pass: test neighbors of best_lb
-    idx = all_lbs.index(best_lb)
-    candidates = [(best_val, best_lb, best_rrr, best_met)]
-    for neighbor_idx in (idx - 1, idx + 1):
-        if 0 <= neighbor_idx < len(all_lbs):
-            res = _evaluate(all_lbs[neighbor_idx])
-            if res is not None:
-                candidates.append(res)
-
-    # pick the best overall
-    candidates.sort(key=lambda x: x[0], reverse=True)
-    _, final_lb, final_rrr, final_met = candidates[0]
-    return final_lb, final_rrr, final_met
 def backtest_continuous_regime(df, best_lbs):
     """
     Continuous regime-switching backtest with RRR applied exactly
     as in optimiser().
     """
-    # 1) compute EMAs once
-    dfi = df.copy()
-    for span in (20, 200, 900):
-        dfi[f'EMA_{span}'] = dfi['close'].ewm(span=span, adjust=False).mean()
-    for lb in set(best_lbs.values()):
-        if lb is not None:
-            dfi[f'EMA_{lb}'] = dfi['close'].ewm(span=lb, adjust=False).mean()
+    # 1) indicators the regime detector needs
+    dfi = compute_indicators(df, DEFAULT_LB)
 
     # 2) label regimes
     regimes = detect_regimes(dfi)
 
     # 3) build full raw & filter
-    ema20    = dfi['EMA_20'].shift(1)
-    ema_lbs  = {r: dfi[f'EMA_{lb}'].shift(1) for r, lb in best_lbs.items()}
-    raw_full = np.zeros(len(dfi), dtype=np.int8)
-    for reg, lb in best_lbs.items():
-        m = regimes == reg
-        raw_full[m] = np.where(ema20[m] > ema_lbs[reg][m], 1, -1)
+    raw_full = create_regime_signals(df, best_lbs, regimes)
     raw_full = filter_raw_signals(raw_full, regimes)
 
     # 4) RRR optimisation on the full signal (exactly like optimiser)
@@ -2493,22 +2374,16 @@ def _optimize_regimes_sequential_impl(is_df):
     import math
     # Was: `global last_unfiltered_raw`. Moved to _runtime_state.
 
-    dfi = is_df.copy()
-    dfi['EMA_20']  = is_df['close'].ewm(span=20,  adjust=False).mean()
-    dfi['EMA_200'] = is_df['close'].ewm(span=200, adjust=False).mean()
-    dfi['EMA_900'] = is_df['close'].ewm(span=900, adjust=False).mean()
+    dfi = compute_indicators(is_df, DEFAULT_LB)
     regimes = detect_regimes(dfi)
 
-    ema20 = dfi['EMA_20'].shift(1).values
-
+    # The default strategy crosses EMA(FAST_EMA_SPAN), so that span has no signal.
     lbs_candidates = [
         lb for lb in range(*LOOKBACK_RANGE)
         if lb != FAST_EMA_SPAN
     ]
-    slow_emas = {
-        lb: is_df['close'].ewm(span=lb, adjust=False).mean().shift(1).values
-        for lb in lbs_candidates
-    }
+    raw_by_lb = {lb: _strategy_signals(is_df, lb)
+                 for lb in {*lbs_candidates, DEFAULT_LB}}
 
     regs = list(REGIME_LABELS)
     best_lbs  = {r: DEFAULT_LB for r in regs}
@@ -2524,11 +2399,7 @@ def _optimize_regimes_sequential_impl(is_df):
             temp_lbs = best_lbs.copy()
             temp_lbs[reg] = lb
 
-            # construct raw signal array
-            raw = np.empty(len(dfi), dtype=np.int8)
-            for i, r in enumerate(regimes):
-                chosen_lb = temp_lbs[r]
-                raw[i]    = 1 if ema20[i] > slow_emas[chosen_lb][i] else -1
+            raw = _pick_by_regime(raw_by_lb, temp_lbs, regimes)
 
             _runtime_state['last_unfiltered_raw'] = None
             sig = parse_signals(raw, dfi['time'])
@@ -3026,12 +2897,8 @@ def _run_wfo_window(is_df, oos_df, lb, window_tag, regimes_is, regimes_oos, rb_s
 
     def _run_segment(df_seg, lb_use, regimes_seg, drift=False, best_lbs_seg=None):
         if best_lbs_seg is not None:
-            dfi = df_seg.copy()
-            for span in (20, 200, 900):
-                dfi[f'EMA_{span}'] = dfi['close'].ewm(span=span, adjust=False).mean()
-            for lb_v in {v for v in best_lbs_seg.values() if v is not None}:
-                dfi[f'EMA_{lb_v}'] = dfi['close'].ewm(span=lb_v, adjust=False).mean()
-            raw = create_regime_signals(dfi, best_lbs_seg, regimes_seg)
+            dfi = compute_indicators(df_seg, DEFAULT_LB)
+            raw = create_regime_signals(df_seg, best_lbs_seg, regimes_seg)
         else:
             dfi = compute_indicators(df_seg.copy(), lb_use)
             raw = create_raw_signals(dfi, lb_use)
@@ -3249,12 +3116,8 @@ def _walk_forward_regime_path(df, met_is_baseline, eq_is_baseline, rb_scenarios)
         regimes_init  = regimes_full.iloc[is_start_init:start_total].reset_index(drop=True)
         initial_lbs, _ = optimize_regimes_sequential(is_df_init)
         if initial_lbs and any(v is not None for v in initial_lbs.values()):
-            dfi_init = is_df_init.copy()
-            for span in (20, 200, 900):
-                dfi_init[f'EMA_{span}'] = dfi_init['close'].ewm(span=span, adjust=False).mean()
-            for lb_v in {v for v in initial_lbs.values() if v is not None}:
-                dfi_init[f'EMA_{lb_v}'] = dfi_init['close'].ewm(span=lb_v, adjust=False).mean()
-            raw_init = create_regime_signals(dfi_init, initial_lbs, regimes_init)
+            dfi_init = compute_indicators(is_df_init, DEFAULT_LB)
+            raw_init = create_regime_signals(is_df_init, initial_lbs, regimes_init)
             sig_init = parse_signals(raw_init, dfi_init['time'])
             tr_init, _, _, rets_init, _ = backtest(dfi_init, sig_init)
             evaluate_filters(tr_init, rets_init, regimes_init)
@@ -3271,12 +3134,8 @@ def _walk_forward_regime_path(df, met_is_baseline, eq_is_baseline, rb_scenarios)
                     break
                 dfo_p     = df.iloc[cur_start:n].reset_index(drop=True)
                 regimes_p = regimes_full.iloc[cur_start:n].reset_index(drop=True)
-                dfi_p = dfo_p.copy()
-                for span in (20, 200, 900):
-                    dfi_p[f'EMA_{span}'] = dfi_p['close'].ewm(span=span, adjust=False).mean()
-                for lb_v in {v for v in best_lbs_p.values() if v is not None}:
-                    dfi_p[f'EMA_{lb_v}'] = dfi_p['close'].ewm(span=lb_v, adjust=False).mean()
-                raw_p = create_regime_signals(dfi_p, best_lbs_p, regimes_p)
+                dfi_p = compute_indicators(dfo_p, DEFAULT_LB)
+                raw_p = create_regime_signals(dfo_p, best_lbs_p, regimes_p)
                 raw_p = filter_raw_signals(raw_p, regimes_p)
                 sig_p = parse_signals(raw_p, dfi_p['time'])
                 tr_p, _, _, _, _ = backtest(dfi_p, sig_p)

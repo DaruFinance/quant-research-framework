@@ -103,7 +103,7 @@ def emit_surface_classic(bt, is_df, window_idx: str, write_header: bool) -> None
     _write(bt, rows, write_header)
 
 
-def _eval_cell_regime(bt, dfi, regimes, ema20, slow_emas, best_lbs,
+def _eval_cell_regime(bt, dfi, regimes, raw_by_lb, best_lbs,
                       reg, lb: int, sl_cell: float):
     """Mirror of optimize_regimes_sequential._evaluate (__init__.py:2291-2360)
     for one (regime, lb, sl) cell. RRR cap 5.0 / range 1..6, in-regime trade
@@ -112,11 +112,7 @@ def _eval_cell_regime(bt, dfi, regimes, ema20, slow_emas, best_lbs,
     temp_lbs = dict(best_lbs)
     temp_lbs[reg] = lb
 
-    # Reuse the optimiser's exact signal construction: ema20 and slow EMAs are
-    # already .shift(1) (== Rust's [i-1] indexing).
-    raw = np.empty(len(dfi), dtype=np.int8)
-    for i, r in enumerate(regimes):
-        raw[i] = 1 if ema20[i] > slow_emas[temp_lbs[r]][i] else -1
+    raw = bt._pick_by_regime(raw_by_lb, temp_lbs, regimes)
     bt._runtime_state['last_unfiltered_raw'] = None
     sig = bt.parse_signals(raw, dfi['time'])
 
@@ -170,24 +166,17 @@ def emit_surface_regime(bt, is_df, best_lbs, window_idx: str,
                         write_header: bool) -> None:
     """Dense regime IS surface for one WFO window, one grid block per
     (window, present-regime). `best_lbs` = the optimiser's FINAL per-regime
-    pick (threaded from the caller). Rebuilds the same EMA scaffold the regime
-    optimiser builds (__init__.py:2261-2280)."""
-    dfi = is_df.copy()
-    dfi['EMA_20'] = is_df['close'].ewm(span=20, adjust=False).mean()
-    dfi['EMA_200'] = is_df['close'].ewm(span=200, adjust=False).mean()
-    dfi['EMA_900'] = is_df['close'].ewm(span=900, adjust=False).mean()
+    pick (threaded from the caller)."""
+    dfi = bt.compute_indicators(is_df, bt.DEFAULT_LB)
     regimes = bt.detect_regimes(dfi)
-    ema20 = dfi['EMA_20'].shift(1).values
 
     lbs_candidates = [lb for lb in range(*bt.LOOKBACK_RANGE) if lb != bt.FAST_EMA_SPAN]
-    slow_emas = {
-        v: is_df['close'].ewm(span=v, adjust=False).mean().shift(1).values
-        for v in lbs_candidates
-    }
-
     regs = list(bt.REGIME_LABELS)
     # best_lbs may arrive as a dict {label: lb}; non-swept regimes held at final.
     final_lbs = {r: best_lbs.get(r, bt.DEFAULT_LB) for r in regs}
+
+    raw_by_lb = {lb: bt._strategy_signals(is_df, lb)
+                 for lb in {*lbs_candidates, *bt._lookbacks(final_lbs)}}
 
     do_sl = bool(bt.EMIT_OPT_SURFACE_SL) and not bt.FOREX_MODE
     sl_mults = SL_GRID_MULTIPLIERS if do_sl else (1.0,)
@@ -201,7 +190,7 @@ def emit_surface_regime(bt, is_df, best_lbs, window_idx: str,
             sl_cell = bt.SL_PERCENTAGE * mult
             for lb in lbs_candidates:
                 met, rrr = _eval_cell_regime(
-                    bt, dfi, regimes, ema20, slow_emas, final_lbs,
+                    bt, dfi, regimes, raw_by_lb, final_lbs,
                     reg, lb, sl_cell)
                 rows.append([window_idx, reg, lb, rrr, si, sl_cell, smode,
                              met['ROI'], met['PF'], met['Sharpe'],

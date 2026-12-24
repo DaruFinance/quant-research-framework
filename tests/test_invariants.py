@@ -105,16 +105,12 @@ def test_create_regime_signals_uses_correct_lb_per_bar():
     regimes = bt.detect_regimes(base)
     raw = bt.create_regime_signals(base, best_lbs, regimes)
 
-    # Mirror create_regime_signals exactly: NaN > NaN is False so the
-    # function emits -1 at warmup bars (no special-case for NaN). What we
-    # actually want to verify is that the LOOKUP picks the right slow-EMA
-    # column for each bar's regime label, NOT the NaN-handling.
+    # The default strategy: +1 above, -1 below, 0 when undefined or equal.
     ema20_prev = base["EMA_20"].shift(1).values
     expected = np.zeros(len(base), dtype=np.int8)
-    for i in range(len(base)):
-        lb = best_lbs[regimes.iat[i]]
-        slow = base[f"EMA_{lb}"].shift(1).iat[i]
-        expected[i] = 1 if (ema20_prev[i] > slow) else -1   # NaN > NaN -> False -> -1
+    for i in range(1, len(base)):
+        slow = base[f"EMA_{best_lbs[regimes.iat[i]]}"].iat[i - 1]
+        expected[i] = np.sign(ema20_prev[i] - slow)
 
     mismatches = np.where(raw != expected)[0]
     assert len(mismatches) == 0, (
