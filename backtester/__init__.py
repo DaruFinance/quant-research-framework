@@ -649,7 +649,7 @@ def _metrics_from_trades(trades):
         hw = np.maximum.accumulate(eq)
         dd = np.max(hw - eq) if tc else 0.0
     else:
-        eq = 1.0 + np.cumsum(rets)
+        eq = 1.0 + np.concatenate(([0.0], np.cumsum(rets)))
         hw = np.maximum.accumulate(eq)
         dd = np.max((hw - eq) / hw) if tc else 0.0
 
@@ -2409,8 +2409,7 @@ def _classic_single_run_impl(df):
         else:  # OOS-raw
             if USE_OOS2:
                 # split trades into OOS1 vs OOS2
-                o1 = [t for t in tr if t[2] < ORIGINAL_OOS]
-                o2 = [t for t in tr if t[2] >= ORIGINAL_OOS]
+                o1, o2 = _split_oos(tr, oos_df)
                 m1 = _metrics_from_trades(o1)
                 m2 = _metrics_from_trades(o2)
                 prettyprint('OOS1-raw', m1)
@@ -2479,8 +2478,7 @@ def _classic_single_run_impl(df):
         print("\nOOS-regime backtest")
         if USE_OOS2:
             # split into first vs. second window
-            o1r = [t for t in tr_oos_reg if t[2] < ORIGINAL_OOS]
-            o2r = [t for t in tr_oos_reg if t[2] >= ORIGINAL_OOS]
+            o1r, o2r = _split_oos(tr_oos_reg, oos_df)
             m1r = _metrics_from_trades(o1r)
             m2r = _metrics_from_trades(o2r)
             prettyprint('OOS1-reg', m1r)
@@ -2488,15 +2486,10 @@ def _classic_single_run_impl(df):
         else:
             prettyprint('OOS-reg', met_oos_reg)
 
-        # 5) count how many of those OOS trades exited in the first ORIGINAL_OOS bars
+        # 5) count how many of those OOS trades exited in OOS1
         if USE_OOS2:
-            n_oos1_trades = sum(
-                1
-                for side, ent, exit_i, *rest in tr_oos_reg
-                if exit_i < ORIGINAL_OOS
-            )
-            o1r = [t for t in tr_oos_reg if t[2] < ORIGINAL_OOS]
-            o2r = [t for t in tr_oos_reg if t[2] >= ORIGINAL_OOS]
+            o1r, o2r = _split_oos(tr_oos_reg, oos_df)
+            n_oos1_trades = len(o1r)
             if not USE_WFO:
                 export_trades(o1r, oos_df, 'EMA-crossover-regime', 'LB-regime', 'OOS1-reg', EXPORT_PATH, first_export)
                 export_trades(o2r, oos_df, 'EMA-crossover-regime', 'LB-regime', 'OOS2-reg', EXPORT_PATH, first_export)
@@ -2602,15 +2595,14 @@ def _classic_single_run_impl(df):
 
         # split into OOS1 vs OOS2
         if USE_OOS2:
-            o1 = [t for t in tr_oos_opt if t[2] < ORIGINAL_OOS]
-            o2 = [t for t in tr_oos_opt if t[2] >= ORIGINAL_OOS]
+            o1, o2 = _split_oos(tr_oos_opt, oos_df)
             n_oos1_trades = len(o1)
 
             m1 = _metrics_from_trades(o1)
             m2 = _metrics_from_trades(o2)
-            print(f"\nOOS1 back-test (first {ORIGINAL_OOS} bars, LB{best_lb})")
+            print(f"\nOOS1 back-test (first {_oos1_bars(oos_df)} bars, LB{best_lb})")
             prettyprint('OOS1-opt', m1, best_lb)
-            print(f"\nOOS2 back-test (last {ORIGINAL_OOS} bars, LB{best_lb})")
+            print(f"\nOOS2 back-test (last {len(oos_df) - _oos1_bars(oos_df)} bars, LB{best_lb})")
             prettyprint('OOS2-opt', m2, best_lb)
             if not USE_WFO:
                 export_trades(o1, dfo_opt,
@@ -2700,11 +2692,7 @@ def _classic_single_run_impl(df):
 
     # count raw OOS-1 trades
     if USE_OOS2:
-        n_oos1_trades = sum(
-            1
-            for side, ent, exit_i, *rest in tr_oos_raw
-            if exit_i < ORIGINAL_OOS
-        )
+        n_oos1_trades = len(_split_oos(tr_oos_raw, oos_df)[0])
     else:
         n_oos1_trades = None
 
@@ -2890,6 +2878,23 @@ def _test_start(n):
             "BACKTEST_CANDLES"
         )
     return max(n - OOS_CANDLES, BACKTEST_CANDLES)
+
+
+def _oos1_bars(oos_df):
+    """Length of the first of the two test windows of USE_OOS2."""
+    return len(oos_df) // 2
+
+
+def _oos1(oos_df):
+    """The bars the stress tests run on: OOS1, which is the whole test period
+    unless USE_OOS2 splits it."""
+    return oos_df.iloc[:_oos1_bars(oos_df)] if USE_OOS2 else oos_df
+
+
+def _split_oos(trades, oos_df):
+    """Trades that closed in OOS1 and in OOS2."""
+    split = _oos1_bars(oos_df)
+    return [t for t in trades if t[2] < split], [t for t in trades if t[2] >= split]
 
 
 def _wfo_is_start(cur_start, first_is_start):
@@ -3212,7 +3217,7 @@ def _apply_news_injection_impl():
     N      = len(df_mod)
     test_start = _test_start(N)
     is_df  = df_mod.iloc[test_start - BACKTEST_CANDLES : test_start].reset_index(drop=True)
-    oos_df = df_mod.iloc[test_start : N].reset_index(drop=True)
+    oos_df = _oos1(df_mod.iloc[test_start : N]).reset_index(drop=True)
 
     # === Classic optimisation path =======================================
     if signals_cache.get('mode') == 'classic':
@@ -3305,7 +3310,7 @@ def apply_combined_robustness(
     N      = len(df_work)
     test_start = _test_start(N)
     is_df  = df_work.iloc[test_start - BACKTEST_CANDLES : test_start].reset_index(drop=True)
-    oos_df = df_work.iloc[test_start : N].reset_index(drop=True)
+    oos_df = _oos1(df_work.iloc[test_start : N]).reset_index(drop=True)
 
     # 2) fee / slippage shock ---------------------------------------------
     fee_old, slip_old = FEE_PCT, SLIPPAGE_PCT
@@ -3430,13 +3435,6 @@ def run_robustness_tests():
         if fee_mult == 1 and slip_mult == 1 and not news_on and not drift_on and not var_on:
             return None
 
-        # if we've doubled OOS_CANDLES, shrink it back so robustness only hits OOS1
-        if USE_OOS2:
-            old_oos = OOS_CANDLES
-            globals()['OOS_CANDLES'] = ORIGINAL_OOS
-        else:
-            old_oos = None
-
         parts = []
         if fee_mult > 1: parts.append('Fee')
         if slip_mult>1:  parts.append('Slippage')
@@ -3453,10 +3451,6 @@ def run_robustness_tests():
             drift=drift_on,
             variance=var_on
         )
-
-        # restore full OOS window for plotting & WFO
-        if old_oos is not None:
-            globals()['OOS_CANDLES'] = old_oos
 
         prettyprint(f"{label} IS",  res['met_is_rb'])
         prettyprint(f"{label} OOS1", res['met_oos_rb'])
