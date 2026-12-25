@@ -639,7 +639,7 @@ def _metrics_from_trades(trades):
     roi  = rets.sum() if tc else 0.0   # sum of R or sum of fracreturns
     wins = rets[rets > 0]
     losses = -rets[rets <= 0]
-    pf   = wins.sum() / losses.sum() if losses.size else float('inf')
+    pf   = wins.sum() / losses.sum() if losses.sum() else float('inf')
     expc = (wins.mean() if wins.size else 0) * wr \
          - (losses.mean() if losses.size else 0) * (1 - wr)
     shp  = (rets.mean() / rets.std() * sqrt(tc)) if tc > 1 and rets.std() else 0.0
@@ -1787,7 +1787,7 @@ def _backtest_numba_core(o, h, l, c, sig,
 
     wins   = rets[rets > 0]
     losses = -rets[rets <= 0]
-    pf   = wins.sum()/losses.sum() if losses.size else np.inf
+    pf   = wins.sum()/losses.sum() if losses.sum() else np.inf
     expc = (wins.mean() if wins.size else 0)*wr - (losses.mean() if losses.size else 0)*(1-wr)
     shp  = (rets.mean()/rets.std()*np.sqrt(tc)) if tc>1 and rets.std() else 0.0
     hw   = _cummax(eq_frac) 

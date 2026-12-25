@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The profit factor is infinite when the losing trades add up to zero, as in the
+  Rust port. Such a run used to stop with a division by zero.
 - A session ends at its end time and at every change of New York date. Files
   that leave out the closed hours used to carry positions overnight, and the
   bar at the end time was treated in two ways.
