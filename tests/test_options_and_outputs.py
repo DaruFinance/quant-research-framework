@@ -186,7 +186,9 @@ def test_regime_runs_trade_from_bar_200(bar, entered):
 def test_a_confluence_removes_the_entries_it_forbids_and_nothing_else(monkeypatch, rule):
     df = make_df(800, seed=4)
     dfi = bt.compute_indicators(df, 13)
-    raw = bt.create_raw_signals(dfi, 13)
+    raw = np.where(dfi["EMA_20"] > dfi["EMA_13"], 1, -1).astype(np.int8)
+    monkeypatch.setitem(bt._runtime_state, "_last_df", dfi)     # as the bundled strategy does
+    monkeypatch.setitem(bt._runtime_state, "_last_lb", 13)
     plain = bt.parse_signals(raw, dfi["time"])
     monkeypatch.setattr(bt, "CONFLUENCES", rule)
     codes = bt.make_codes(dfi, raw, 13)
