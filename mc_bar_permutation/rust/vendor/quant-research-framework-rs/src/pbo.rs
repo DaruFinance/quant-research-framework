@@ -14,8 +14,8 @@
 //! Numeric parity contract with `pbo.py`:
 //!   * per-bar returns = first difference with prepend=M[0] so row 0 = 0
 //!     (pbo.py:122);
-//!   * `sharpe` = (mean/std(ddof=1))*sqrt(n), 0.0 if <2 finite or sd<=0,
-//!     computed in that grouping order (pbo.py:55);
+//!   * `sharpe` = (mean/std(ddof=1))*sqrt(n) from per-fold sums, 0.0 if <2
+//!     finite or the variance is within rounding of 0;
 //!   * fold edges = np.linspace(0,T,S+1,dtype=int): step = T/S (ONE f64
 //!     division), interior edge_k = (k*step) as usize, and the LAST edge
 //!     is forced to exactly T (numpy endpoint=True override). See
@@ -33,22 +33,21 @@
 //! iterator. Post-processing only; cross-language guarantee is
 //! `tools/parity_pbo.py`.
 
-/// Per-bar Sharpe: (mean/std(ddof=1))*sqrt(n). Mirrors `pbo.py::_sharpe`
-/// grouping exactly (division materialised before the sqrt multiply).
-fn sharpe(returns: &[f64]) -> f64 {
-    let r: Vec<f64> = returns.iter().copied().filter(|x| x.is_finite()).collect();
-    let n = r.len();
-    if n < 2 {
+/// Finite count, sum and sum of squares of one trial's returns in a fold.
+type FoldSums = (f64, f64, f64);
+
+/// Mean / std(ddof=1) * sqrt(n) over a union of folds, 0.0 if degenerate.
+/// Same formula and rounding guard as `_sharpes` in `pbo.py`.
+fn sharpe(folds: impl Iterator<Item = FoldSums>) -> f64 {
+    let (n, sum, squares) = folds.fold((0.0, 0.0, 0.0),
+        |a, f| (a.0 + f.0, a.1 + f.1, a.2 + f.2));
+    if n < 2.0 {
         return 0.0;
     }
-    let nf = n as f64;
-    let mean = r.iter().sum::<f64>() / nf;
-    let ss: f64 = r.iter().map(|&x| (x - mean) * (x - mean)).sum();
-    let sd = (ss / (nf - 1.0)).sqrt();
-    if sd <= 0.0 {
-        return 0.0;
-    }
-    (mean / sd) * nf.sqrt()
+    let mean = sum / n;
+    let square = squares / n;
+    let var = (square - mean * mean) * n / (n - 1.0);
+    if var <= 1e-12 * square { 0.0 } else { mean / var.sqrt() * n.sqrt() }
 }
 
 /// Fold edges reproducing `np.linspace(0, T, S+1, dtype=int)`. Interior
@@ -139,33 +138,23 @@ pub fn cscv(m: &[Vec<f64>], s: usize) -> Cscv {
     let edges = fold_edges(t, s);
     let folds: Vec<(usize, usize)> = (0..s).map(|k| (edges[k], edges[k + 1])).collect();
 
+    // Per-fold sums are enough for the Sharpe of any union of folds.
+    let sums: Vec<Vec<FoldSums>> = folds.iter().map(|&(a, b)| {
+        (0..n).map(|ni| {
+            rets[a..b].iter().map(|r| r[ni]).filter(|x| x.is_finite())
+                .fold((0.0, 0.0, 0.0), |acc, x| (acc.0 + 1.0, acc.1 + x, acc.2 + x * x))
+        }).collect()
+    }).collect();
+
     let half = s / 2;
     let mut lambdas: Vec<f64> = Vec::new();
 
     for c in combinations_half(s, half) {
-        let mut mask_in = vec![false; t];
-        for &k in &c {
-            let (a, b) = folds[k];
-            for bar in a..b {
-                mask_in[bar] = true;
-            }
-        }
-
-        let mut sr_in = vec![0.0f64; n];
-        let mut sr_out = vec![0.0f64; n];
-        for ni in 0..n {
-            let mut col_in: Vec<f64> = Vec::new();
-            let mut col_out: Vec<f64> = Vec::new();
-            for bar in 0..t {
-                if mask_in[bar] {
-                    col_in.push(rets[bar][ni]);
-                } else {
-                    col_out.push(rets[bar][ni]);
-                }
-            }
-            sr_in[ni] = sharpe(&col_in);
-            sr_out[ni] = sharpe(&col_out);
-        }
+        let side = |inside: bool, ni: usize| {
+            sharpe((0..s).filter(|k| c.contains(k) == inside).map(|k| sums[k][ni]))
+        };
+        let sr_in: Vec<f64> = (0..n).map(|ni| side(true, ni)).collect();
+        let sr_out: Vec<f64> = (0..n).map(|ni| side(false, ni)).collect();
 
         // n* = argmax sr_in. np.argmax returns the FIRST max on ties.
         let mut n_star = 0usize;

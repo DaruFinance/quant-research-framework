@@ -105,16 +105,12 @@ def test_create_regime_signals_uses_correct_lb_per_bar():
     regimes = bt.detect_regimes(base)
     raw = bt.create_regime_signals(base, best_lbs, regimes)
 
-    # Mirror create_regime_signals exactly: NaN > NaN is False so the
-    # function emits -1 at warmup bars (no special-case for NaN). What we
-    # actually want to verify is that the LOOKUP picks the right slow-EMA
-    # column for each bar's regime label, NOT the NaN-handling.
+    # The default strategy: +1 above, -1 below, 0 when undefined or equal.
     ema20_prev = base["EMA_20"].shift(1).values
     expected = np.zeros(len(base), dtype=np.int8)
-    for i in range(len(base)):
-        lb = best_lbs[regimes.iat[i]]
-        slow = base[f"EMA_{lb}"].shift(1).iat[i]
-        expected[i] = 1 if (ema20_prev[i] > slow) else -1   # NaN > NaN -> False -> -1
+    for i in range(1, len(base)):
+        slow = base[f"EMA_{best_lbs[regimes.iat[i]]}"].iat[i - 1]
+        expected[i] = np.sign(ema20_prev[i] - slow)
 
     mismatches = np.where(raw != expected)[0]
     assert len(mismatches) == 0, (
@@ -124,45 +120,34 @@ def test_create_regime_signals_uses_correct_lb_per_bar():
 
 
 # ---------------------------------------------------------------------------
-# Forex: every per-trade PnL must be within [-position_size_fx,
-# +position_size_fx * RRR] up to the entry+exit fees. Mirrors the cap that
-# `(price_move_pips / (RRR*stop_pips)) * RRR` is clipped to [-1, RRR].
+# Forex: a move of the stop distance is worth one R at any price, and with
+# CLAMP_RESULTS every PnL before costs stays within [-1, +RRR].
 # ---------------------------------------------------------------------------
-def test_forex_pnl_clamped_to_R_band(monkeypatch):
-    monkeypatch.setattr(bt, "FOREX_MODE", True)
-    monkeypatch.setattr(bt, "PIP_SIZE",   0.0001)
-    # Pre-multiply the SL/TP percents: backtester does this at import
-    # time when FOREX_MODE is True, but we flipped it at runtime.
-    monkeypatch.setattr(bt, "SL_PERCENTAGE", 1.0 * 0.0001)
-    monkeypatch.setattr(bt, "TP_PERCENTAGE", 3.0 * 0.0001)
-    monkeypatch.setattr(bt, "RISK_AMOUNT", 1.0)
-    monkeypatch.setattr(bt, "ACCOUNT_SIZE", 1.0)
-    monkeypatch.setattr(bt, "POSITION_SIZE", 1.0)
+@pytest.mark.parametrize("clamp", [False, True])
+def test_forex_pnl_is_measured_in_stop_distances(monkeypatch, clamp):
+    sl, tp = 0.4, 1.2
+    for name, value in dict(FOREX_MODE=True, SL_PERCENTAGE=sl, TP_PERCENTAGE=tp,
+                            RISK_AMOUNT=1.0, ACCOUNT_SIZE=1.0, POSITION_SIZE=1.0,
+                            CLAMP_RESULTS=clamp).items():
+        monkeypatch.setattr(bt, name, value)
 
     df = _df_from_bars(800, seed=11)
     dfi = bt.compute_indicators(df, bt.DEFAULT_LB)
     raw = bt.create_raw_signals(dfi, bt.DEFAULT_LB)
     parsed = bt.parse_signals(raw, dfi["time"])
     trades, _, _, _, _ = bt.backtest(dfi, parsed)
+    assert len(trades) > 5
 
-    if not trades:
-        pytest.skip("no trades produced on this fixture")
-
-    rrr = bt.TP_PERCENTAGE / bt.SL_PERCENTAGE
-    pos_size_fx = 1.0
-    # Fees subtract from PnL: entry fee = pos_size_fx * fee_rate, exit fee =
-    # qty * exit_price * fee_rate (qty = pos_size_fx / entry_price, so exit
-    # fee ≈ pos_size_fx * (exit/entry) * fee_rate ≈ pos_size_fx * fee_rate).
-    # Total fees ≈ 2 * pos_size_fx * fee_rate. Add a tiny FP slack.
-    fee_band = 2 * pos_size_fx * (bt.FEE_PCT / 100.0) + 1e-6
-    upper = pos_size_fx * rrr + fee_band
-    lower = -pos_size_fx - fee_band
-
-    out_of_band = [(t[1], t[6]) for t in trades if not (lower <= t[6] <= upper)]
-    assert not out_of_band, (
-        f"Forex PnL not clamped, {len(out_of_band)} trades outside "
-        f"[{lower:.6f}, {upper:.6f}]. First few: {out_of_band[:5]}"
-    )
+    outside = 0
+    for side, _, _, entry, exit_, qty, pnl, _, _, fee, *_ in trades:
+        r = side * (exit_ - entry) / sl
+        outside += not -1 <= r <= tp / sl
+        if clamp:
+            r = min(max(r, -1.0), tp / sl)
+        assert qty == pytest.approx(1 / sl)
+        assert fee == pytest.approx(qty * (entry + exit_) * bt.FEE_PCT / 100)
+        assert pnl == pytest.approx(r - fee)
+    assert outside              # stops filled past the stop do occur here
 
 
 # ---------------------------------------------------------------------------

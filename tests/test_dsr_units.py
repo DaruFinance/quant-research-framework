@@ -64,13 +64,16 @@ def test_optimizer_captures_each_trials_own_observations(monkeypatch, mode, opti
     def backtest(df, sig):
         lb = int(df.lb.iloc[0])
         met = {"Trades": len(returns[lb]), "Sharpe": float(lb * 10),
-               "PF": 1.0, "MaxDrawdown": 0.0}
+               "PF": 1.0, "MaxDrawdown": 0.0, "ROI": float(returns[lb].sum())}
         return [], met, [], returns[lb], None
 
     monkeypatch.setattr(bt, "backtest", backtest)
     monkeypatch.setattr(bt, "_runtime_state", {})
     bt.optimiser(frame, [2, 3], "Sharpe", 1)
-    expected = [dsr.sharpe_per_observation(returns[lb]) for lb in [2, 3]]
+    # Each target multiple tried is a trial of its own.
+    tried = len(bt.RRR_MULTIPLES) if optimize_rrr else 1
+    expected = [dsr.sharpe_per_observation(returns[lb])
+                for lb in [2, 3] for _ in range(tried)]
     assert bt._runtime_state["_last_trial_sharpes"] == pytest.approx(expected)
 
 

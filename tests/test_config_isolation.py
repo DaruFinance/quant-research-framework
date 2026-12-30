@@ -138,9 +138,22 @@ def test_with_forex_helper_returns_new_config():
     assert fx.forex_mode is True
     assert fx.account_size == 1.0
     assert fx.position_size == 1.0
-    # SL/TP scaled by pip_size
-    assert fx.sl_percentage == cfg.sl_percentage * cfg.pip_size
-    assert fx.tp_percentage == cfg.tp_percentage * cfg.pip_size
+    # Stop and target are pip distances
+    assert fx.sl_percentage == cfg.forex_sl_pips * cfg.pip_size
+    assert fx.tp_percentage == cfg.forex_tp_pips * cfg.pip_size
+    # Applying it twice changes nothing, and it can be undone
+    assert fx.with_forex(True) == fx
+    assert fx.with_forex(False) == cfg
+
+
+def test_with_forex_uses_the_pip_settings():
+    fx = bt.Config(forex_sl_pips=25, forex_tp_pips=50, pip_size=0.01).with_forex()
+    assert (fx.sl_percentage, fx.tp_percentage) == (0.25, 0.5)
+
+
+def test_with_forex_rejects_a_percentage_stop():
+    with pytest.raises(ValueError, match="forex_sl_pips"):
+        bt.Config(sl_percentage=2.0).with_forex()
 
 
 # ----------------------------------------------------------------------

@@ -100,13 +100,20 @@ def strategy_signals(df: pd.DataFrame, strategy: dict) -> tuple[pd.DataFrame, np
     return prepared, raw.astype(np.int8, copy=False)
 
 
-def config_from_spec(values: dict) -> bt.Config:
+def config_from_spec(values: dict, source: str = "") -> bt.Config:
+    """In forex mode the spec gives the stop and target in pips; `pip_size`
+    defaults to the one of the source file and results are in R."""
     unknown = sorted(set(values) - ALLOWED_CONFIG)
     if unknown:
         raise ValueError(f"unsupported config fields: {', '.join(unknown)}")
     cfg = bt.Config()
     for name, value in values.items():
         setattr(cfg, name, value)
+    if cfg.forex_mode:
+        cfg.pip_size = values.get("pip_size", bt._resolve_pip_size(source))
+        cfg.sl_percentage *= cfg.pip_size
+        cfg.tp_percentage *= cfg.pip_size
+        cfg.risk_amount = cfg.account_size = cfg.position_size = 1.0
     cfg.use_monte_carlo = False
     cfg.print_equity_curve = False
     cfg.use_wfo = False
@@ -156,7 +163,7 @@ def main() -> None:
     )
     permuted_hash = sha256(bars_path)
     df = load_binary(bars_path)
-    cfg = config_from_spec(dict(spec.get("config", {})))
+    cfg = config_from_spec(dict(spec.get("config", {})), str(source_path))
     with bt.with_config(cfg):
         prepared, raw = strategy_signals(df, dict(spec.get("strategy", {})))
         signals = bt.parse_signals(raw, prepared["time"])

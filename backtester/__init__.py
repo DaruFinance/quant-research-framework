@@ -39,7 +39,7 @@ CSV_FILE            = os.environ.get("BT_CSV", "data/your_ohlc.csv") # <-- put y
 
 ACCOUNT_SIZE        = 100_000.0      # total account equity in USD
 RISK_AMOUNT         = 2_500.0       # dollars you are willing to lose per trade
-SLIPPAGE_PCT        = 0.03           # slippage % per order (entry and exit)
+SLIPPAGE_PCT        = 0.03           # slippage per order: % of price, or pips in forex mode
 FEE_PCT             = 0.02         # commission % per order (entry and exit)
 FUNDING_FEE         = 0.01         # funding fee % charged at 00:00,08:00,16:00 UTC (crypto only)
 
@@ -73,7 +73,7 @@ OPT_METRIC          = "Sharpe"              # ROI, PF, Sharpe, WinRate, Exp, Max
 # two are different statistics by design; see the paper's Sharpe-convention note.
 SHARPE_MODE         = "trade"               # "trade" | "bar"
 MIN_TRADES          = 10
-SMART_OPTIMIZATION  = True    # True to skip spiky optimisations
+SMART_OPTIMIZATION  = False   # True: skip a lookback whose PF is >10% above a neighbour's
 DRAWDOWN_CONSTRAINT = None    # Skip optimizations with a drawdown higher than the value input. Use "None" for OFF
 
 PRINT_EQUITY_CURVE  = True                       # plot
@@ -95,27 +95,21 @@ MASK_EXITS = False        # confluence filter: when False (default), the
                           # When True, the rule applies to exits too: useful for
                           # strategies where exit signals also need confirmation.
 
-LEGACY_SIDE_BUG = False   # RRR-optimisation side comparison: the original
-                          # `side == 'long'` test compared int8 against str and
-                          # always took the else (short) branch. Default is now
-                          # the corrected `side == 1` test. Set True to
-                          # reproduce numerical results of research published
-                          # against versions <= v0.2.4 that depended on the
-                          # buggy code path. See CHANGELOG v0.2.5.
+# Forex mode: when True, stop, target and slippage are distances in pips and
+# results are in R (one R = the loss at the stop distance). The default stop
+# is wide enough for hourly bars of the major pairs, whose median range is
+# about 13 pips. SL_PERCENTAGE and TP_PERCENTAGE then hold the two distances
+# in price units; set the pips here, not the percentages.
+FOREX_MODE     = False
+FOREX_SL_PIPS  = 30.0
+FOREX_TP_PIPS  = 90.0
 
-# Forex mode: when True, use pip-based risk units.
-FOREX_MODE = False        # Convert percentage distances to pip distances.
-
-CLAMP_RESULTS = False     # Conceptual gap-handling for the crypto path. When
-                          # True, every realized trade's pnl-before-costs is
-                          # clipped to [-1R, +RRR*R] (R = entry_price *
-                          # sl_percentage / 100). This mirrors the R-unit
-                          # clamping that forex mode applies unconditionally,
-                          # so a bar that gaps through SL/TP cannot record a
-                          # loss larger than 1R or a gain larger than the
-                          # configured RRR. No effect when FOREX_MODE is True
-                          # (forex already clamps on every exit) or when
-                          # SL_PERCENTAGE is 0.
+CLAMP_RESULTS = False     # When True, every realized trade's pnl-before-costs is
+                          # clipped to [-1R, +RRR*R], R being the stop distance
+                          # times the quantity, so a bar that gaps through the
+                          # stop cannot record a loss larger than 1R. The clip
+                          # hides real gap losses; no effect when SL_PERCENTAGE
+                          # is 0.
 
 FILTER_REGIMES     = False      # works only when USE_REGIME_SEG == True
 FILTER_DIRECTIONS  = False      # blocks long / short based on IS stats
@@ -130,6 +124,7 @@ REGIME_LABELS: list[str] = ['Uptrend', 'Downtrend', 'Ranging']
 FEE_SHOCK              = False          # Multiply fees for stress testing.
 SLIPPAGE_SHOCK         = False          # True to apply slippage shock (5x slippage)
 NEWS_CANDLES_INJECTION = False          # Inject synthetic high-volatility candles.
+NEWS_INJECTION_SEED    = 42             # Same candles on every run.
 ENTRY_DRIFT            = False          # Shift entries one candle forward.
 INDICATOR_VARIANCE     = False          # Perturb selected lookback by +/- 1.
 
@@ -184,7 +179,7 @@ def _resolve_pip_size(csv_path: str) -> float:
             return float(override)
         except ValueError:
             raise ValueError(f"BT_PIP_SIZE={override!r} is not a valid float")
-    if "JPY" in csv_path:
+    if "JPY" in csv_path.upper():
         import warnings
         warnings.warn(
             f"PIP_SIZE auto-set to 0.01 because CSV path {csv_path!r} contains "
@@ -197,9 +192,9 @@ def _resolve_pip_size(csv_path: str) -> float:
 
 PIP_SIZE   = _resolve_pip_size(CSV_FILE)
 if FOREX_MODE:
-    # turn your percent vars into fraction-of-price pip distances
-    SL_PERCENTAGE *= PIP_SIZE
-    TP_PERCENTAGE *= PIP_SIZE
+    # stop and target as price distances
+    SL_PERCENTAGE = FOREX_SL_PIPS * PIP_SIZE
+    TP_PERCENTAGE = FOREX_TP_PIPS * PIP_SIZE
 if FOREX_MODE:
     # risk is fixed at 1 R
     RISK_AMOUNT   = 1.0
@@ -284,7 +279,7 @@ class Config:
     opt_metric: str = "Sharpe"
     sharpe_mode: str = "trade"
     min_trades: int = 10
-    smart_optimization: bool = True
+    smart_optimization: bool = False
     drawdown_constraint: Optional[float] = None
     fast_ema_span: int = 20
 
@@ -305,15 +300,14 @@ class Config:
     # Confluence + legacy
     confluences: Optional[str] = None
     mask_exits: bool = False
-    legacy_side_bug: bool = False
 
     # Forex
     forex_mode: bool = False
+    forex_sl_pips: float = 30.0
+    forex_tp_pips: float = 90.0
     pip_size: float = 0.0001
 
-    # Clamp realized pnl-before-costs to [-1R, +RRR*R] in the crypto path.
-    # Conceptual fill model for gap-prone instruments; no-op in forex mode
-    # (forex already clamps on every exit).
+    # Clamp realized pnl-before-costs to [-1R, +RRR*R].
     clamp_results: bool = False
 
     # Regime / filters
@@ -387,8 +381,9 @@ class Config:
         'optimize_rrr': 'OPTIMIZE_RRR',
         'confluences': 'CONFLUENCES',
         'mask_exits': 'MASK_EXITS',
-        'legacy_side_bug': 'LEGACY_SIDE_BUG',
         'forex_mode': 'FOREX_MODE',
+        'forex_sl_pips': 'FOREX_SL_PIPS',
+        'forex_tp_pips': 'FOREX_TP_PIPS',
         'pip_size': 'PIP_SIZE',
         'clamp_results': 'CLAMP_RESULTS',
         'filter_regimes': 'FILTER_REGIMES',
@@ -477,19 +472,29 @@ class Config:
         return prev
 
     def with_forex(self, on: bool = True) -> 'Config':
-        """Return a copy with forex-mode defaults applied.
-
-        Mirrors the import-time `if FOREX_MODE:` block in the legacy module:
-        SL/TP get scaled by pip_size, account/risk/position go to 1.0 R-units.
+        """Return a copy in forex mode, with the stop and target taken from
+        `forex_sl_pips` and `forex_tp_pips` and account, risk and position
+        set to 1 (one R). Set those two fields and `pip_size` first.
+        `with_forex(False)` returns to the default account and stop.
         """
         new = Config(**{f.name: getattr(self, f.name) for f in fields(self)})
-        new.forex_mode = on
+        names = ('sl_percentage', 'tp_percentage', 'risk_amount',
+                 'account_size', 'position_size')
+        default = Config()
         if on:
-            new.sl_percentage = self.sl_percentage * new.pip_size
-            new.tp_percentage = self.tp_percentage * new.pip_size
-            new.risk_amount = 1.0
-            new.account_size = 1.0
-            new.position_size = 1.0
+            if not self.forex_mode and any(
+                    getattr(self, n) != getattr(default, n) for n in names[:2]):
+                raise ValueError(
+                    "forex mode takes its stop and target from forex_sl_pips "
+                    "and forex_tp_pips; leave sl_percentage and tp_percentage "
+                    "at their defaults")
+            new.sl_percentage = self.forex_sl_pips * self.pip_size
+            new.tp_percentage = self.forex_tp_pips * self.pip_size
+            new.risk_amount = new.account_size = new.position_size = 1.0
+        elif self.forex_mode:
+            for n in names:
+                setattr(new, n, getattr(default, n))
+        new.forex_mode = on
         return new
 
     def with_sessions(self, on: bool, start: str = "8:00", end: str = "16:50") -> 'Config':
@@ -634,7 +639,7 @@ def _metrics_from_trades(trades):
     roi  = rets.sum() if tc else 0.0   # sum of R or sum of fracreturns
     wins = rets[rets > 0]
     losses = -rets[rets <= 0]
-    pf   = wins.sum() / losses.sum() if losses.size else float('inf')
+    pf   = wins.sum() / losses.sum() if losses.sum() else float('inf')
     expc = (wins.mean() if wins.size else 0) * wr \
          - (losses.mean() if losses.size else 0) * (1 - wr)
     shp  = (rets.mean() / rets.std() * sqrt(tc)) if tc > 1 and rets.std() else 0.0
@@ -645,7 +650,7 @@ def _metrics_from_trades(trades):
         hw = np.maximum.accumulate(eq)
         dd = np.max(hw - eq) if tc else 0.0
     else:
-        eq = 1.0 + np.cumsum(rets)
+        eq = 1.0 + np.concatenate(([0.0], np.cumsum(rets)))
         hw = np.maximum.accumulate(eq)
         dd = np.max((hw - eq) / hw) if tc else 0.0
 
@@ -685,7 +690,8 @@ def load_ohlc(path: str) -> pd.DataFrame:
     # OHLC CSVs and their parity remain byte-identical.
     _avail = pd.read_csv(path, nrows=0).columns
     _cols = ['time', 'open', 'high', 'low', 'close'] + (['volume'] if 'volume' in _avail else [])
-    df = pd.read_csv(path, usecols=_cols)
+    # The default parser can be off in the last digit; this one reads every price exactly.
+    df = pd.read_csv(path, usecols=_cols, float_precision='round_trip')
     if 'volume' in _cols:
         df['volume'] = df['volume'].fillna(0.0)
     # 1) Parse UNIX seconds as UTC timestamps
@@ -960,9 +966,20 @@ def compute_in_flags(times: pd.Series) -> np.ndarray:
     return np.array([in_session(ts) for ts in times], dtype=np.bool_)
 
 
+def _new_day(times: pd.Series) -> np.ndarray:
+    """True where a bar's New York date differs from the bar before it. A
+    session never runs past midnight, so the change of date ends it even when
+    the file has no bar outside the session."""
+    day = times.dt.tz_localize(None).dt.normalize().to_numpy()
+    out = np.zeros(len(day), dtype=np.bool_)
+    out[1:] = day[1:] != day[:-1]
+    return out
+
+
 #  2) Numbacompiled core loop 
 @njit
-def _parse_signals_numba(raw: np.ndarray, in_flags: np.ndarray) -> np.ndarray:
+def _parse_signals_numba(raw: np.ndarray, in_flags: np.ndarray,
+                         new_day: np.ndarray) -> np.ndarray:
     n = raw.shape[0]
     sig = np.zeros(n, np.int8)
     pos = 0
@@ -974,7 +991,7 @@ def _parse_signals_numba(raw: np.ndarray, in_flags: np.ndarray) -> np.ndarray:
             in_prev = False
             continue
 
-        if not in_prev:
+        if not in_prev or new_day[i]:
             pos = r
             in_prev = True
             continue
@@ -1003,7 +1020,8 @@ def parse_signals(raw: np.ndarray, times: pd.Series) -> np.ndarray:
 
     # 2) get the raw flip codes
     raw_i8 = raw.astype(np.int8, copy=False)
-    sig    = _parse_signals_numba(raw_i8, in_flags)
+    new_day = _new_day(times) if TRADE_SESSIONS else np.zeros(raw.shape[0], dtype=np.bool_)
+    sig    = _parse_signals_numba(raw_i8, in_flags, new_day)
 
     # 3) now strip out any flips that fail your confluence
     last_df = _runtime_state['_last_df']
@@ -1100,19 +1118,34 @@ def detect_regimes(df: pd.DataFrame) -> pd.Series:
 
 def create_regime_signals(df, best_lbs, regimes):
     """
-    Create raw regime-aware EMA signals.
-    The slow EMA is selected per bar from best_lbs[regime].
-    The output is +1/-1 on each bar; parse_signals() applies flip logic.
+    Raw signals of the user's strategy with a lookback per regime.
+
+    `create_raw_signals` runs once per distinct lookback in `best_lbs`, and
+    each bar takes the signal of its own regime's lookback. Bars of a regime
+    without a lookback get 0 (hold).
     """
-    ema20 = df['EMA_20'].shift(1)
-    raw   = np.zeros(len(df), dtype=np.int8)
+    return _pick_by_regime(
+        {lb: _strategy_signals(df, lb) for lb in _lookbacks(best_lbs)},
+        best_lbs, regimes)
 
-    for i, reg in enumerate(regimes):
-        lb   = best_lbs[reg]
-        slow = df[f'EMA_{lb}'].shift(1).iat[i]
-        raw[i] = 1 if ema20.iat[i] > slow else -1
 
+def _lookbacks(best_lbs):
+    return sorted({lb for lb in best_lbs.values() if lb is not None})
+
+
+def _strategy_signals(df, lb):
+    return np.asarray(create_raw_signals(compute_indicators(df, lb), lb))
+
+
+def _pick_by_regime(raw_by_lb, best_lbs, regimes):
+    labels = np.asarray(regimes)
+    raw = np.zeros(len(labels), dtype=np.int8)
+    for reg, lb in best_lbs.items():
+        if lb is not None:
+            mask = labels == reg
+            raw[mask] = raw_by_lb[lb][mask]
     return raw
+
 
 def evaluate_filters(trades, rets, regimes=None):
     """
@@ -1129,7 +1162,8 @@ def evaluate_filters(trades, rets, regimes=None):
     blocked_directions.clear()
     blocked_pairs.clear()
 
-    filt_reg = globals().get("FILTER_REGIMES", False)
+    trades = [("long" if t[0] == 1 else "short", *t[1:]) for t in trades]
+    filt_reg = globals().get("FILTER_REGIMES", False) and regimes is not None
     filt_dir = globals().get("FILTER_DIRECTIONS", False)
     if not (filt_reg or filt_dir):
         return  # nothing to do
@@ -1187,39 +1221,22 @@ def evaluate_filters(trades, rets, regimes=None):
             if tc > 50 and pf_ < 1:
                 blocked_pairs.setdefault(reg, set()).add(d)
 
-def filter_raw_signals(raw, regimes=None):
+def filter_signals(sig, regimes=None):
     """
-    Zeroout raw entries that fall into a blocked regime / direction,
-    but preserve the original raw in _runtime_state['last_unfiltered_raw']
-    so exits still fire.
+    Block entries in a blocked regime / direction. A blocked entry becomes
+    the exit of the opposite position (code 1 -> 4, code 3 -> 2), so the flip
+    still closes what is open and the strategy then stays flat.
     """
-    # Was: `global last_unfiltered_raw, blocked_regimes, ...`. blocked_*
-    # are read-only here (no rebind), and last_unfiltered_raw now lives
-    # in the _runtime_state dict so we can mutate without `global`.
-    _runtime_state['last_unfiltered_raw'] = raw.copy()
-
     if not (FILTER_REGIMES or FILTER_DIRECTIONS):
-        return raw
+        return sig
 
-    out = raw.copy()
-    for i, v in enumerate(raw):
-        if v == 0:
-            continue
-        side = 'long' if v == 1 else 'short'
-        reg  = regimes[i] if regimes is not None else None
-
-        # direction-wide blocks
-        if side in blocked_directions:
-            out[i] = 0
-            continue
-        # regime-wide blocks
-        if reg and reg in blocked_regimes:
-            out[i] = 0
-            continue
-        # perregime & direction blocks
-        if reg and reg in blocked_pairs and side in blocked_pairs[reg]:
-            out[i] = 0
-
+    out = sig.copy()
+    for i in np.flatnonzero((sig == 1) | (sig == 3)):
+        side = 'long' if sig[i] == 1 else 'short'
+        reg  = np.asarray(regimes)[i] if regimes is not None else None
+        if (side in blocked_directions or reg in blocked_regimes
+                or side in blocked_pairs.get(reg, ())):
+            out[i] = 4 if sig[i] == 1 else 2
     return out
 
 
@@ -1256,8 +1273,9 @@ def _prepare_backtest_inputs(df, sig):
         t_start = datetime.strptime(SESSION_START, "%H:%M").time()
         t_end   = datetime.strptime(SESSION_END,   "%H:%M").time()
 
+        # [SESSION_START, SESSION_END), as in in_session().
         session_mask     = ((times.dt.time >= t_start) &
-                            (times.dt.time <= t_end)).to_numpy(np.bool_)
+                            (times.dt.time < t_end)).to_numpy(np.bool_)
         session_idxs     = np.flatnonzero(session_mask).astype(np.int64)
         # v0.2.3 fix: previously this required the bar's local time to
         # *exactly* equal SESSION_END (e.g. 16:50). Bars at any other
@@ -1265,7 +1283,8 @@ def _prepare_backtest_inputs(df, sig):
         # force-close, so positions could carry across out-of-session
         # windows. Mark the LAST in-session bar of each contiguous
         # in-session run instead.
-        next_in = np.concatenate([session_mask[1:], [False]])
+        # A new day ends the run too: files can leave out the closed hours.
+        next_in = np.concatenate([session_mask[1:] & ~_new_day(times)[1:], [False]])
         session_end_mask = session_mask & ~next_in
     else:
         session_idxs     = np.arange(n, dtype=np.int64)
@@ -1312,6 +1331,25 @@ def _five_segment_sums(vec):
 
 
 @njit(cache=True)
+def _fill(price, direction, slip, use_forex):
+    """Price of an order after slippage; direction is 1 to buy, -1 to sell.
+    `slip` is a price distance in forex mode and a fraction of price otherwise."""
+    if use_forex:
+        return price + direction * slip
+    return price * (1 + direction * slip)
+
+
+@njit(cache=True)
+def _open_size(entry_price, position_size, sl_perc, fee_rate, use_forex):
+    """(quantity, entry fee) of a new position. Forex mode sizes it so that a
+    move of the stop distance is worth `position_size` (1 R)."""
+    if use_forex:
+        qty = position_size / sl_perc
+        return qty, qty * entry_price * fee_rate
+    return position_size / entry_price, position_size * fee_rate
+
+
+@njit(cache=True)
 def _decompose_costs(side_val, entry_price, exit_price, qty,
                      fee_entry, fee_exit, funding_acc, slip,
                      use_forex, pnl):
@@ -1320,23 +1358,20 @@ def _decompose_costs(side_val, entry_price, exit_price, qty,
     Returns (fee, slippage, funding, gross_pnl) such that:
         gross_pnl - fee - slippage - funding == pnl   (to fp tolerance)
 
-    Crypto (use_forex=False):
         fee       = fee_entry + fee_exit
         slippage  = qty * slip * (raw_entry + raw_exit)
                     with raw_* recovered via the inverse slippage adjust:
                       raw_entry = entry_price / (1 + slip)  for long entry
                       raw_exit  = exit_price  / (1 - slip)  for long exit
-                      (mirror for short)
+                      (mirror for short); in forex mode slip is a price
+                      distance, so slippage = 2 * qty * slip
         funding   = funding_acc (caller resets to 0 after this returns)
         gross_pnl = pnl + fee + slippage + funding (identity check)
-
-    Forex (use_forex=True):
-        R-unit pnl already folds slippage and funding into trade_res;
-        we surface slippage = funding = 0 and gross_pnl = pnl + fee.
     """
     fee_total = fee_entry + fee_exit
     if use_forex:
-        return fee_total, 0.0, 0.0, pnl + fee_total
+        slippage = 2.0 * qty * slip
+        return fee_total, slippage, funding_acc, pnl + fee_total + slippage + funding_acc
     if side_val == 1:
         raw_entry = entry_price / (1.0 + slip)
         raw_exit  = exit_price  / (1.0 - slip)
@@ -1350,23 +1385,16 @@ def _decompose_costs(side_val, entry_price, exit_price, qty,
 
 
 @njit(cache=True)
-def _clamp_crypto_pnl(side_val, entry_price, exit_price, qty,
-                      sl_perc, tp_perc,
-                      fee_entry, fee_exit, funding_acc):
-    """Crypto-path R-unit clamp. Returns net pnl with pnl-before-costs
-    clipped to [-1R, +RRR*R] where R = entry_price * sl_perc/100. Mirrors
-    the forex closure's trade_res clip so gap-prone instruments cannot
-    exceed the configured R bounds. Caller must guarantee sl_perc > 0.
-    """
-    direction = (exit_price - entry_price) if side_val == 1 else (entry_price - exit_price)
-    r_size = entry_price * (sl_perc / 100.0)
-    rrr = tp_perc / sl_perc
-    r_value = (qty * direction) / (qty * r_size)
-    if r_value < -1.0:
-        r_value = -1.0
-    elif r_value > rrr:
-        r_value = rrr
-    return r_value * qty * r_size - (fee_entry + fee_exit + funding_acc)
+def _net_pnl(side_val, entry_price, exit_price, qty,
+             sl_perc, tp_perc, costs, use_forex, clamp_results):
+    """Net pnl of a trade. With `clamp_results`, pnl before costs is clipped
+    to [-1R, +RRR*R], where R is the stop distance times the quantity."""
+    move = (exit_price - entry_price) if side_val == 1 else (entry_price - exit_price)
+    if clamp_results and sl_perc > 0.0:
+        r_size = sl_perc if use_forex else entry_price * (sl_perc / 100.0)
+        r_value = min(max((qty * move) / (qty * r_size), -1.0), tp_perc / sl_perc)
+        return r_value * qty * r_size - costs
+    return qty * move - costs
 
 
 @njit(cache=True)
@@ -1376,12 +1404,13 @@ def _backtest_numba_core(o, h, l, c, sig,
                          use_forex, use_sessions, use_regime,
                          use_sl, use_tp,
                          # numeric constants --------------------------------------------
-                         sl_perc, tp_perc, pip_size,
+                         # tp_by_bar[i] is the target of a position opened on bar i
+                         sl_perc, tp_by_bar,
                          fee_rate, slip, funding_rate,
                          position_size, account_size,
                          # hold-period bin -----------------------------------
                          max_hold_bars,
-                         # clamp realized pnl-before-costs to [-1R, +RRR*R] (crypto only)
+                         # clamp realized pnl-before-costs to [-1R, +RRR*R]
                          clamp_results,
                          # carryin -----------------------------------------------------
                          carry_side, carry_ent_idx, carry_entry_price):
@@ -1410,8 +1439,7 @@ def _backtest_numba_core(o, h, l, c, sig,
     # position's life. Decomposition identity:
     #     gross_pnl - fee - slippage - funding == net_pnl  (to 1e-9)
     # net_pnl is stored explicitly alongside the existing pnl field for
-    # API symmetry; they are numerically equal by construction. Forex
-    # mode emits slippage=funding=0 (R-unit math folds those terms in).
+    # API symmetry; they are numerically equal by construction.
     trades_fee     = List.empty_list(types.float64)
     trades_slip    = List.empty_list(types.float64)
     trades_funding = List.empty_list(types.float64)
@@ -1425,6 +1453,7 @@ def _backtest_numba_core(o, h, l, c, sig,
     entry_price  = 0.0
     qty          = 0.0
     fee_entry    = 0.0
+    tp_perc      = tp_by_bar[0]
 
     if use_forex:
         position_size_fx = position_size   # = 1.0 (see wrapper)
@@ -1436,8 +1465,7 @@ def _backtest_numba_core(o, h, l, c, sig,
         open_pos    = 1 if carry_side == 1 else -1
         ent_bar     = carry_ent_idx
         entry_price = carry_entry_price
-        qty         = position_size / entry_price
-        fee_entry   = position_size * fee_rate
+        qty, fee_entry = _open_size(entry_price, position_size, sl_perc, fee_rate, use_forex)
         if not use_forex:
             # no equity update yet (will happen on exit)
             pass
@@ -1446,10 +1474,9 @@ def _backtest_numba_core(o, h, l, c, sig,
     for idx in session_idxs:
         # 1 funding every 8 h (crypto)
         if open_pos != 0 and funding_mask[idx]:
-            fee_f = qty * o[idx] * funding_rate
-            funding_acc += fee_f
-            if not use_forex:
-                equity_list[-1] = equity_list[-1] - fee_f
+            # accrued here, charged once: it is part of the trade's net PnL,
+            # which is what moves equity when the position closes.
+            funding_acc += qty * o[idx] * funding_rate
 
         code   = sig[idx]
 
@@ -1478,8 +1505,160 @@ def _backtest_numba_core(o, h, l, c, sig,
 
         price_open = o[idx]
 
+        # ------------- signaldriven entry & exit at bar OPEN ---------------
+        if code == 1:                       # go long
+            # 1a) close short
+            if open_pos == -1:
+                exit_price = _fill(price_open, 1, slip, use_forex)
+                fee_exit   = qty * exit_price * fee_rate
+                pnl = _net_pnl(-1, entry_price, exit_price, qty,
+                               sl_perc, tp_perc, fee_entry + fee_exit + funding_acc,
+                               use_forex, clamp_results)
+                # cost decomposition.
+                fee_v, slip_v, fund_v, gross_v = _decompose_costs(
+                    -1, entry_price, exit_price, qty,
+                    fee_entry, fee_exit, funding_acc, slip,
+                    use_forex, pnl)
+                if not use_forex:
+                    funding_acc = 0.0
+
+                # store
+                trades_side.append(-1)
+                trades_ent.append(ent_bar)
+                trades_exit.append(idx)
+                trades_ep.append(entry_price)
+                trades_xp.append(exit_price)
+                trades_qty.append(qty)
+                trades_pnl.append(pnl)
+                trades_leg_id.append(0)
+                trades_tgid.append(len(trades_tgid))
+                trades_fee.append(fee_v)
+                trades_slip.append(slip_v)
+                trades_funding.append(fund_v)
+                trades_gross.append(gross_v)
+                trades_net.append(pnl)
+                if not use_forex:
+                    equity_list.append(equity_list[-1] + pnl)
+                open_pos = 0            # flat
+
+            # 1b) open long
+            if open_pos == 0:
+                entry_price = _fill(price_open, 1, slip, use_forex)
+                qty, fee_entry = _open_size(entry_price, position_size, sl_perc, fee_rate, use_forex)
+                open_pos    = 1
+                ent_bar     = idx
+                tp_perc     = tp_by_bar[idx]
+
+        elif code == 3:                   # go short (mirror)
+            if open_pos == 1:
+                exit_price = _fill(price_open, -1, slip, use_forex)
+                fee_exit   = qty * exit_price * fee_rate
+                pnl = _net_pnl(1, entry_price, exit_price, qty,
+                               sl_perc, tp_perc, fee_entry + fee_exit + funding_acc,
+                               use_forex, clamp_results)
+                # cost decomposition.
+                fee_v, slip_v, fund_v, gross_v = _decompose_costs(
+                    1, entry_price, exit_price, qty,
+                    fee_entry, fee_exit, funding_acc, slip,
+                    use_forex, pnl)
+                if not use_forex:
+                    funding_acc = 0.0
+
+                trades_side.append(1)
+                trades_ent.append(ent_bar)
+                trades_exit.append(idx)
+                trades_ep.append(entry_price)
+                trades_xp.append(exit_price)
+                trades_qty.append(qty)
+                trades_pnl.append(pnl)
+                trades_leg_id.append(0)
+                trades_tgid.append(len(trades_tgid))
+                trades_fee.append(fee_v)
+                trades_slip.append(slip_v)
+                trades_funding.append(fund_v)
+                trades_gross.append(gross_v)
+                trades_net.append(pnl)
+                if not use_forex:
+                    equity_list.append(equity_list[-1] + pnl)
+                open_pos = 0
+
+            if open_pos == 0:
+                entry_price = _fill(price_open, -1, slip, use_forex)
+                qty, fee_entry = _open_size(entry_price, position_size, sl_perc, fee_rate, use_forex)
+                open_pos    = -1
+                ent_bar     = idx
+                tp_perc     = tp_by_bar[idx]
+
+        elif code == 2 and open_pos == 1:  # long  close
+            exit_price = _fill(price_open, -1, slip, use_forex)
+            fee_exit   = qty * exit_price * fee_rate
+            pnl = _net_pnl(1, entry_price, exit_price, qty,
+                           sl_perc, tp_perc, fee_entry + fee_exit + funding_acc,
+                           use_forex, clamp_results)
+            # cost decomposition.
+            fee_v, slip_v, fund_v, gross_v = _decompose_costs(
+                1, entry_price, exit_price, qty,
+                fee_entry, fee_exit, funding_acc, slip,
+                use_forex, pnl)
+            if not use_forex:
+                funding_acc = 0.0
+
+            trades_side.append(1)
+            trades_ent.append(ent_bar)
+            trades_exit.append(idx)
+            trades_ep.append(entry_price)
+            trades_xp.append(exit_price)
+            trades_qty.append(qty)
+            trades_pnl.append(pnl)
+            trades_leg_id.append(0)
+            trades_tgid.append(len(trades_tgid))
+            trades_fee.append(fee_v)
+            trades_slip.append(slip_v)
+            trades_funding.append(fund_v)
+            trades_gross.append(gross_v)
+            trades_net.append(pnl)
+            if not use_forex:
+                equity_list.append(equity_list[-1] + pnl)
+            open_pos = 0
+
+        elif code == 4 and open_pos == -1: # short  close
+            exit_price = _fill(price_open, 1, slip, use_forex)
+            fee_exit   = qty * exit_price * fee_rate
+            pnl = _net_pnl(-1, entry_price, exit_price, qty,
+                           sl_perc, tp_perc, fee_entry + fee_exit + funding_acc,
+                           use_forex, clamp_results)
+            # cost decomposition.
+            fee_v, slip_v, fund_v, gross_v = _decompose_costs(
+                -1, entry_price, exit_price, qty,
+                fee_entry, fee_exit, funding_acc, slip,
+                use_forex, pnl)
+            if not use_forex:
+                funding_acc = 0.0
+
+            trades_side.append(-1)
+            trades_ent.append(ent_bar)
+            trades_exit.append(idx)
+            trades_ep.append(entry_price)
+            trades_xp.append(exit_price)
+            trades_qty.append(qty)
+            trades_pnl.append(pnl)
+            trades_leg_id.append(0)
+            trades_tgid.append(len(trades_tgid))
+            trades_fee.append(fee_v)
+            trades_slip.append(slip_v)
+            trades_funding.append(fund_v)
+            trades_gross.append(gross_v)
+            trades_net.append(pnl)
+            if not use_forex:
+                equity_list.append(equity_list[-1] + pnl)
+            open_pos = 0
+
         # ---------- intrabar SL / TP check ----------------------------------
-        if open_pos != 0 and code not in (1, 3) and not end_bar_flag:
+        # Runs after the orders at this bar's open, on whatever position is
+        # then held, so a position opened on this bar is protected from its
+        # first bar and one closed at the open cannot also hit a level later
+        # in the same bar.
+        if open_pos != 0:
             if use_forex:
                 sl_pr = entry_price - sl_perc if open_pos==1 else entry_price + sl_perc
                 tp_pr = entry_price + tp_perc if open_pos==1 else entry_price - tp_perc
@@ -1487,36 +1666,30 @@ def _backtest_numba_core(o, h, l, c, sig,
                 sl_pr = entry_price * (1 - sl_perc/100) if open_pos==1 else entry_price * (1 + sl_perc/100)
                 tp_pr = entry_price * (1 + tp_perc/100) if open_pos==1 else entry_price * (1 - tp_perc/100)
 
-            hit_sl = (l[idx] <= sl_pr) if open_pos==1 else (h[idx] >= sl_pr)
-            hit_tp = (h[idx] >= tp_pr) if open_pos==1 else (l[idx] <= tp_pr)
-            if hit_sl and hit_tp:          # mutually exclusive
-                hit_tp = False
+            hit_sl = use_sl and ((l[idx] <= sl_pr) if open_pos==1 else (h[idx] >= sl_pr))
+            hit_tp = use_tp and ((h[idx] >= tp_pr) if open_pos==1 else (l[idx] <= tp_pr))
 
+            # Both levels inside one bar: the order is unknown, so the stop wins.
             is_sl_hit = None
-            if use_sl and hit_sl:
+            if hit_sl:
                 is_sl_hit = True
-            elif use_tp and hit_tp:
+            elif hit_tp:
                 is_sl_hit = False
 
             if is_sl_hit is not None:
                 raw_exit   = sl_pr if is_sl_hit else tp_pr
-                exit_price = raw_exit * (1 - slip) if open_pos==1 else raw_exit * (1 + slip)
+                # The bar opened beyond the stop: the stop price was never
+                # available, so the fill is the open. A target passed at the
+                # open still fills at the target, the conservative side.
+                if is_sl_hit and ent_bar != idx:
+                    raw_exit = min(sl_pr, price_open) if open_pos==1 else max(sl_pr, price_open)
+                exit_price = _fill(raw_exit, -open_pos, slip, use_forex)
                 fee_exit   = qty * exit_price * fee_rate
 
                 # ----- PNL --------------------------------------------------
-                if use_forex:
-                    if is_sl_hit:
-                        pnl = -position_size_fx - (fee_entry + fee_exit)
-                    else:
-                        RRR = tp_perc / sl_perc
-                        pnl = position_size_fx * RRR - (fee_entry + fee_exit)
-                elif clamp_results and sl_perc > 0.0:
-                    pnl = _clamp_crypto_pnl(open_pos, entry_price, exit_price, qty,
-                                             sl_perc, tp_perc,
-                                             fee_entry, fee_exit, funding_acc)
-                else:
-                    pnl = qty * ((exit_price - entry_price) if open_pos==1 else (entry_price - exit_price)) \
-                          - (fee_entry + fee_exit + funding_acc)
+                pnl = _net_pnl(open_pos, entry_price, exit_price, qty,
+                               sl_perc, tp_perc, fee_entry + fee_exit + funding_acc,
+                               use_forex, clamp_results)
                 # cost decomposition BEFORE funding_acc reset so
                 # the helper sees the funding actually paid on this leg.
                 fee_v, slip_v, fund_v, gross_v = _decompose_costs(
@@ -1550,220 +1723,15 @@ def _backtest_numba_core(o, h, l, c, sig,
 
                 # flat
                 open_pos = 0
-                continue
-
-        # ------------- signaldriven entry & exit at bar OPEN ---------------
-        if code == 1:                       # go long
-            # 1a) close short
-            if open_pos == -1:
-                exit_price = price_open * (1 + slip)
-                fee_exit   = qty * exit_price * fee_rate
-                if use_forex:
-                    price_move      = entry_price - exit_price
-                    price_move_pips = price_move / pip_size
-                    stop_pips       = sl_perc / pip_size
-                    RRR             = tp_perc / sl_perc
-                    trade_res       = (price_move_pips / (RRR*stop_pips)) * RRR
-                    trade_res       = max(min(trade_res, RRR), -1)
-                    pnl = trade_res * position_size_fx - (fee_entry + fee_exit)
-                elif clamp_results and sl_perc > 0.0:
-                    pnl = _clamp_crypto_pnl(-1, entry_price, exit_price, qty,
-                                             sl_perc, tp_perc,
-                                             fee_entry, fee_exit, funding_acc)
-                else:
-                    pnl = qty * (entry_price - exit_price) - (fee_entry + fee_exit + funding_acc)
-                # cost decomposition.
-                fee_v, slip_v, fund_v, gross_v = _decompose_costs(
-                    -1, entry_price, exit_price, qty,
-                    fee_entry, fee_exit, funding_acc, slip,
-                    use_forex, pnl)
-                if not use_forex:
-                    funding_acc = 0.0
-
-                # store
-                trades_side.append(-1)
-                trades_ent.append(ent_bar)
-                trades_exit.append(idx)
-                trades_ep.append(entry_price)
-                trades_xp.append(exit_price)
-                trades_qty.append(qty)
-                trades_pnl.append(pnl)
-                trades_leg_id.append(0)
-                trades_tgid.append(len(trades_tgid))
-                trades_fee.append(fee_v)
-                trades_slip.append(slip_v)
-                trades_funding.append(fund_v)
-                trades_gross.append(gross_v)
-                trades_net.append(pnl)
-                if not use_forex:
-                    equity_list.append(equity_list[-1] + pnl)
-                open_pos = 0            # flat
-
-            # 1b) open long
-            if open_pos == 0:
-                fee_entry = position_size * fee_rate
-                entry_price = price_open * (1 + slip)
-                qty         = position_size / entry_price
-                open_pos    = 1
-                ent_bar     = idx
-
-        elif code == 3:                   # go short (mirror)
-            if open_pos == 1:
-                exit_price = price_open * (1 - slip)
-                fee_exit   = qty * exit_price * fee_rate
-                if use_forex:
-                    price_move      = exit_price - entry_price
-                    price_move_pips = price_move / pip_size
-                    stop_pips       = sl_perc / pip_size
-                    RRR             = tp_perc / sl_perc
-                    trade_res       = (price_move_pips / (RRR*stop_pips)) * RRR
-                    trade_res       = max(min(trade_res, RRR), -1)
-                    pnl = trade_res * position_size_fx - (fee_entry + fee_exit)
-                elif clamp_results and sl_perc > 0.0:
-                    pnl = _clamp_crypto_pnl(1, entry_price, exit_price, qty,
-                                             sl_perc, tp_perc,
-                                             fee_entry, fee_exit, funding_acc)
-                else:
-                    pnl = qty * (exit_price - entry_price) - (fee_entry + fee_exit + funding_acc)
-                # cost decomposition.
-                fee_v, slip_v, fund_v, gross_v = _decompose_costs(
-                    1, entry_price, exit_price, qty,
-                    fee_entry, fee_exit, funding_acc, slip,
-                    use_forex, pnl)
-                if not use_forex:
-                    funding_acc = 0.0
-
-                trades_side.append(1)
-                trades_ent.append(ent_bar)
-                trades_exit.append(idx)
-                trades_ep.append(entry_price)
-                trades_xp.append(exit_price)
-                trades_qty.append(qty)
-                trades_pnl.append(pnl)
-                trades_leg_id.append(0)
-                trades_tgid.append(len(trades_tgid))
-                trades_fee.append(fee_v)
-                trades_slip.append(slip_v)
-                trades_funding.append(fund_v)
-                trades_gross.append(gross_v)
-                trades_net.append(pnl)
-                if not use_forex:
-                    equity_list.append(equity_list[-1] + pnl)
-                open_pos = 0
-
-            if open_pos == 0:
-                fee_entry = position_size * fee_rate
-                entry_price = price_open * (1 - slip)
-                qty         = position_size / entry_price
-                open_pos    = -1
-                ent_bar     = idx
-
-        elif code == 2 and open_pos == 1:  # long  close
-            exit_price = price_open * (1 - slip)
-            fee_exit   = qty * exit_price * fee_rate
-            if use_forex:
-                price_move      = exit_price - entry_price
-                price_move_pips = price_move / pip_size
-                stop_pips       = sl_perc / pip_size
-                RRR             = tp_perc / sl_perc
-                trade_res       = (price_move_pips / (RRR*stop_pips)) * RRR
-                trade_res       = max(min(trade_res, RRR), -1)
-                pnl = trade_res * position_size_fx - (fee_entry + fee_exit)
-            elif clamp_results and sl_perc > 0.0:
-                pnl = _clamp_crypto_pnl(1, entry_price, exit_price, qty,
-                                         sl_perc, tp_perc,
-                                         fee_entry, fee_exit, funding_acc)
-            else:
-                pnl = qty * (exit_price - entry_price) - (fee_entry + fee_exit + funding_acc)
-            # cost decomposition.
-            fee_v, slip_v, fund_v, gross_v = _decompose_costs(
-                1, entry_price, exit_price, qty,
-                fee_entry, fee_exit, funding_acc, slip,
-                use_forex, pnl)
-            if not use_forex:
-                funding_acc = 0.0
-
-            trades_side.append(1)
-            trades_ent.append(ent_bar)
-            trades_exit.append(idx)
-            trades_ep.append(entry_price)
-            trades_xp.append(exit_price)
-            trades_qty.append(qty)
-            trades_pnl.append(pnl)
-            trades_leg_id.append(0)
-            trades_tgid.append(len(trades_tgid))
-            trades_fee.append(fee_v)
-            trades_slip.append(slip_v)
-            trades_funding.append(fund_v)
-            trades_gross.append(gross_v)
-            trades_net.append(pnl)
-            if not use_forex:
-                equity_list.append(equity_list[-1] + pnl)
-            open_pos = 0
-
-        elif code == 4 and open_pos == -1: # short  close
-            exit_price = price_open * (1 + slip)
-            fee_exit   = qty * exit_price * fee_rate
-            if use_forex:
-                price_move      = entry_price - exit_price
-                price_move_pips = price_move / pip_size
-                stop_pips       = sl_perc / pip_size
-                RRR             = tp_perc / sl_perc
-                trade_res       = (price_move_pips / (RRR*stop_pips)) * RRR
-                trade_res       = max(min(trade_res, RRR), -1)
-                pnl = trade_res * position_size_fx - (fee_entry + fee_exit)
-            elif clamp_results and sl_perc > 0.0:
-                pnl = _clamp_crypto_pnl(-1, entry_price, exit_price, qty,
-                                         sl_perc, tp_perc,
-                                         fee_entry, fee_exit, funding_acc)
-            else:
-                pnl = qty * (entry_price - exit_price) - (fee_entry + fee_exit + funding_acc)
-            # cost decomposition.
-            fee_v, slip_v, fund_v, gross_v = _decompose_costs(
-                -1, entry_price, exit_price, qty,
-                fee_entry, fee_exit, funding_acc, slip,
-                use_forex, pnl)
-            if not use_forex:
-                funding_acc = 0.0
-
-            trades_side.append(-1)
-            trades_ent.append(ent_bar)
-            trades_exit.append(idx)
-            trades_ep.append(entry_price)
-            trades_xp.append(exit_price)
-            trades_qty.append(qty)
-            trades_pnl.append(pnl)
-            trades_leg_id.append(0)
-            trades_tgid.append(len(trades_tgid))
-            trades_fee.append(fee_v)
-            trades_slip.append(slip_v)
-            trades_funding.append(fund_v)
-            trades_gross.append(gross_v)
-            trades_net.append(pnl)
-            if not use_forex:
-                equity_list.append(equity_list[-1] + pnl)
-            open_pos = 0
 
     # ------------ forceclose any open trade on the last bar ----------------
     if open_pos != 0:
         price_last = o[-1]
-        exit_price = price_last * (1 - slip) if open_pos==1 else price_last * (1 + slip)
+        exit_price = _fill(price_last, -open_pos, slip, use_forex)
         fee_exit   = qty * exit_price * fee_rate
-        if use_forex:
-            price_move      = (exit_price - entry_price) if open_pos==1 else (entry_price - exit_price)
-            price_move_pips = price_move / pip_size
-            stop_pips       = sl_perc / pip_size
-            RRR             = tp_perc / sl_perc
-            trade_res       = (price_move_pips / (RRR*stop_pips)) * RRR
-            trade_res       = max(min(trade_res, RRR), -1)
-            pnl = trade_res * position_size_fx - (fee_entry + fee_exit)
-        elif clamp_results and sl_perc > 0.0:
-            pnl = _clamp_crypto_pnl(open_pos, entry_price, exit_price, qty,
-                                     sl_perc, tp_perc,
-                                     fee_entry, fee_exit, funding_acc)
-        else:
-            pnl = qty * ((exit_price - entry_price) if open_pos==1 else (entry_price - exit_price)) \
-                  - (fee_entry + fee_exit + funding_acc)
+        pnl = _net_pnl(open_pos, entry_price, exit_price, qty,
+                       sl_perc, tp_perc, fee_entry + fee_exit + funding_acc,
+                       use_forex, clamp_results)
         # cost decomposition (force-close on last bar; no
         # funding_acc reset needed: kernel returns shortly after).
         fee_v, slip_v, fund_v, gross_v = _decompose_costs(
@@ -1819,7 +1787,7 @@ def _backtest_numba_core(o, h, l, c, sig,
 
     wins   = rets[rets > 0]
     losses = -rets[rets <= 0]
-    pf   = wins.sum()/losses.sum() if losses.size else np.inf
+    pf   = wins.sum()/losses.sum() if losses.sum() else np.inf
     expc = (wins.mean() if wins.size else 0)*wr - (losses.mean() if losses.size else 0)*(1-wr)
     shp  = (rets.mean()/rets.std()*np.sqrt(tc)) if tc>1 and rets.std() else 0.0
     hw   = _cummax(eq_frac) 
@@ -1845,6 +1813,26 @@ def _backtest_numba_core(o, h, l, c, sig,
     return trades, metrics_tuple, eq_frac, rets, None
 
 
+def _bar_equity(df, trades, start):
+    """Equity at every bar: `start`, plus the PnL of closed trades, plus the
+    open position marked at the bar's close."""
+    n = len(df)
+    realized = np.zeros(n)
+    unreal = np.zeros(n)
+    if not trades:
+        return start + realized
+    close = df["close"].to_numpy(dtype=float)
+    for side, ent, exi, ep, xp, qty, pnl, *_ in trades:   # trades carry extra cost/panel fields; only the first 7 are used here
+        e, x = int(ent), int(exi)
+        if x < e:
+            continue
+        if x < n:
+            realized[x:] += pnl
+        d = 1.0 if side == 1 else -1.0
+        unreal[e:x] = d * qty * (close[e:x] - ep)
+    return start + realized + unreal
+
+
 def _bar_based_sharpe(df, trades, use_forex, account_size):
     """Standard calendar-time Sharpe on the per-bar mark-to-market equity curve.
 
@@ -1858,30 +1846,10 @@ def _bar_based_sharpe(df, trades, use_forex, account_size):
     n = len(df)
     if n < 3 or not trades:
         return 0.0
-    close = df["close"].to_numpy(dtype=float)
-    realized = np.zeros(n)
-    unreal = np.zeros(n)
     if use_forex:
-        sl_dist = SL_PERCENTAGE * PIP_SIZE
-        rrr = (TP_PERCENTAGE / SL_PERCENTAGE) if SL_PERCENTAGE else 1.0
-    for side, ent, exi, ep, xp, qty, pnl, *_ in trades:   # trades carry extra cost/panel fields; bar-Sharpe uses the first 7
-        e, x = int(ent), int(exi)
-        if x < e:
-            continue
-        if x < n:
-            realized[x:] += pnl
-        d = 1.0 if side == 1 else -1.0
-        for i in range(e, min(x, n)):
-            if use_forex:
-                r = (d * (close[i] - ep) / sl_dist) if sl_dist else 0.0
-                unreal[i] = min(max(r, -1.0), rrr) * POSITION_SIZE
-            else:
-                unreal[i] = d * qty * (close[i] - ep)
-    if use_forex:
-        bar_eq = realized + unreal               # R-units around 0
-        ret = np.diff(bar_eq)                     # additive R increments
+        ret = np.diff(_bar_equity(df, trades, 0.0))   # additive R increments
     else:
-        bar_eq = account_size + realized + unreal
+        bar_eq = _bar_equity(df, trades, account_size)
         ret = np.diff(bar_eq) / bar_eq[:-1]       # compounding (pct-change)
     ret = ret[np.isfinite(ret)]
     if ret.size < 2 or ret.std() <= 0:
@@ -1903,7 +1871,12 @@ def _bar_based_sharpe(df, trades, use_forex, account_size):
 
 
 # User-facing wrapper (keeps backward-compatible signature).
-def backtest(df, raw_sig, carry_in=None):
+def backtest(df, raw_sig, carry_in=None, tp_by_bar=None):
+    """Backtest one signal array. `tp_by_bar`, if given, holds the target of a
+    position opened on each bar, in the units of TP_PERCENTAGE, and switches
+    the target on."""
+    if FOREX_MODE and not SL_PERCENTAGE > 0:
+        raise ValueError("forex mode sizes trades by the stop distance; SL_PERCENTAGE must be > 0")
     # Build normalized signal inputs and route them to the Numba core.
     prep = _prepare_backtest_inputs(df, raw_sig)
 
@@ -1920,14 +1893,15 @@ def backtest(df, raw_sig, carry_in=None):
         prep["session_idxs"], prep["session_end"],
         prep["funding_mask"],
         FOREX_MODE, TRADE_SESSIONS, USE_REGIME_SEG,
-        USE_SL, USE_TP,
-        SL_PERCENTAGE, TP_PERCENTAGE, PIP_SIZE,
+        USE_SL, USE_TP or tp_by_bar is not None,
+        SL_PERCENTAGE,
+        np.full(len(df), float(TP_PERCENTAGE)) if tp_by_bar is None else tp_by_bar,
         FEE_PCT/100, SLIPPAGE_PCT*(PIP_SIZE if FOREX_MODE else 0.01),
         0.0 if FOREX_MODE else FUNDING_FEE/100,
         1.0 if FOREX_MODE else RISK_AMOUNT,
         ACCOUNT_SIZE,
         MAX_HOLD_BARS,
-        CLAMP_RESULTS,                                  # crypto R-clamp toggle
+        CLAMP_RESULTS,
         carry_side_num, carry_ent, carry_price
     )
 
@@ -1943,6 +1917,55 @@ def backtest(df, raw_sig, carry_in=None):
         metrics["Sharpe"] = _bar_based_sharpe(df, trades, FOREX_MODE, ACCOUNT_SIZE)
 
     return trades, metrics, eq_frac, rets, None
+
+
+RRR_MULTIPLES = range(1, 4)         # targets tried, as multiples of the stop
+REGIME_RRR_MULTIPLES = range(1, 6)  # the same, in regime mode
+
+
+@contextmanager
+def _target(rrr):
+    """Run the body with the profit target at `rrr` times the stop.
+    `None` keeps the configured target."""
+    if rrr is None:
+        yield
+        return
+    g = globals()
+    old = TP_PERCENTAGE, USE_TP
+    g['TP_PERCENTAGE'], g['USE_TP'] = rrr * SL_PERCENTAGE, True
+    try:
+        yield
+    finally:
+        g['TP_PERCENTAGE'], g['USE_TP'] = old
+
+
+def _regime_targets(regimes, best_rrrs):
+    """Per-bar targets from the multiple chosen for each regime, or None when
+    no regime has one. A regime without a multiple keeps TP_PERCENTAGE."""
+    chosen = {r: v for r, v in (best_rrrs or {}).items() if v is not None}
+    if not chosen:
+        return None
+    labels = np.asarray(regimes)
+    tp = np.full(len(labels), float(TP_PERCENTAGE))
+    for reg, rrr in chosen.items():
+        tp[labels == reg] = rrr * SL_PERCENTAGE
+    return tp
+
+
+def _search_target(dfi, sig, multiples=RRR_MULTIPLES):
+    """Backtest each target multiple and keep the one with the highest net
+    result, all costs included. The smallest multiple wins a tie.
+
+    Returns (rrr, its backtest() result, {rrr: backtest() result})."""
+    best_rrr, best, tried = None, None, {}
+    for rrr in multiples:
+        with _target(rrr):
+            res = backtest(dfi, sig)
+        tried[rrr] = res
+        if best is None or res[1]['ROI'] > best[1]['ROI']:
+            best_rrr, best = rrr, res
+    best[1]['RRR'] = best_rrr
+    return best_rrr, best, tried
 
 
 # 6. OPTIMISER  now with Smart Optimization support
@@ -1970,6 +1993,7 @@ def _optimiser_impl(df, lb_range, metric, min_trades):
     # so we can mutate without `global`. See _runtime_state docstring.
     eval_cache = {}
     trial_observation_sharpes = {}
+    trial_equity = {}
 
     # Helper to evaluate a single lookback
     def _evaluate(lb):
@@ -1982,61 +2006,12 @@ def _optimiser_impl(df, lb_range, metric, min_trades):
         _runtime_state['last_unfiltered_raw'] = raw.copy()
         sig = parse_signals(raw, dfi['time'])
 
-        # 2) Backtest (with or without RRR optimisation)
-        if not OPTIMIZE_RRR:
-            _, met, _, trial_returns, _ = backtest(dfi, sig)
+        # 2) Backtest, once per target multiple when the target is searched
+        if OPTIMIZE_RRR:
+            _, (_, met, _, _, _), tried = _search_target(dfi, sig)
         else:
-            # --- quick probe at fixed 5 R ---
-            old_tp, old_tp_flag = TP_PERCENTAGE, USE_TP
-            globals()['TP_PERCENTAGE'] = 5 * SL_PERCENTAGE
-            globals()['USE_TP']        = True
-
-            _runtime_state['last_unfiltered_raw'] = raw.copy()
-            trades_probe, _, _, _, _ = backtest(dfi, sig)
-
-            # compute peak and close R multiples
-            peak_Rs, close_Rs = [], []
-            for side, e, x, *_ in trades_probe:
-                entry_price = dfi['close'].iloc[e]
-                risk = entry_price * SL_PERCENTAGE / 100.0
-
-                # NOTE: pre-v0.2.5 used `side == 'long'`, which compared int8
-                # against a str and always took the else branch. Default now is
-                # the corrected `side == 1` test; LEGACY_SIDE_BUG=True reverts.
-                is_long = (side == 'long') if LEGACY_SIDE_BUG else (side == 1)
-                if is_long:
-                    high_slice = dfi['high'].iloc[e:x+1].values
-                    peak_R = (high_slice.max() - entry_price) / risk
-                    close_R = (dfi['close'].iloc[x] - entry_price) / risk
-                else:  # short
-                    low_slice = dfi['low'].iloc[e:x+1].values
-                    peak_R = (entry_price - low_slice.min()) / risk
-                    close_R = (entry_price - dfi['close'].iloc[x]) / risk
-
-                peak_Rs.append(min(peak_R, 3.0))
-                close_Rs.append(close_R)
-
-            peak_Rs = np.array(peak_Rs, dtype=float)
-            close_Rs = np.array(close_Rs, dtype=float)
-
-            # sum R for each candidate R_target
-            sum_R_for_candidates = {
-                R_target: np.where(peak_Rs >= R_target, R_target, close_Rs).sum()
-                for R_target in range(1, 4)
-            }
-
-            # pick best RRR
-            best_rrr = max(sum_R_for_candidates, key=sum_R_for_candidates.get)
-
-            # re-run with optimal TP
-            globals()['TP_PERCENTAGE'] = best_rrr * SL_PERCENTAGE
-            _runtime_state['last_unfiltered_raw'] = raw.copy()
-            _, met, _, trial_returns, _ = backtest(dfi, sig)
-            met['RRR'] = best_rrr
-
-            # restore TP settings
-            globals()['TP_PERCENTAGE'] = old_tp
-            globals()['USE_TP']        = old_tp_flag
+            tried = {None: backtest(dfi, sig)}
+            met = tried[None][1]
 
         # 3) filter by minimum trades
         if met['Trades'] < min_trades:
@@ -2053,7 +2028,9 @@ def _optimiser_impl(df, lb_range, metric, min_trades):
         eval_cache[lb] = (val, lb, met)
         if OVERFIT_REPORT:
             from backtester.dsr import sharpe_per_observation
-            trial_observation_sharpes[lb] = sharpe_per_observation(trial_returns)
+            for rrr, (trades, _, _, trial_returns, _) in tried.items():
+                trial_observation_sharpes[lb, rrr] = sharpe_per_observation(trial_returns)
+                trial_equity[lb, rrr] = _bar_equity(dfi, trades, 0.0)
         return eval_cache[lb]
 
     # Build list of all lookbacks and coarse subset
@@ -2114,9 +2091,9 @@ def _optimiser_impl(df, lb_range, metric, min_trades):
                 break
 
     # --- opt-in side-channel: capture the distinct trial Sharpes ---
-    # eval_cache maps each EVALUATED lookback -> (val, lb, met). The set of
-    # distinct lookbacks IS the "strategies tried" set for this single IS
-    # optimisation: window-count-free (effective-trials discipline). Pure
+    # Every (lookback, target multiple) pair that was backtested is one
+    # strategy tried in this single IS optimisation: window-count-free
+    # (effective-trials discipline). Pure
     # write to the scratch dict; no return value, printed line, or
     # control-flow change. Gated so default runs are inert.
     if OVERFIT_REPORT:
@@ -2124,6 +2101,8 @@ def _optimiser_impl(df, lb_range, metric, min_trades):
         # bar Sharpe. Diagnostics always use mean/std of each trial's own
         # trade returns, matching the chosen pooled OOS observations.
         _runtime_state['_last_trial_sharpes'] = list(trial_observation_sharpes.values())
+        # (bars, trials) for PBO, from the same trials on the same IS bars.
+        _runtime_state['_last_trial_equity'] = np.column_stack(list(trial_equity.values()))
 
     return selected[1], selected[2]
 
@@ -2270,217 +2249,24 @@ def export_trades(trades, df, strat, window, sample, path, write_header):
     _safe_append_or_write_trade_csv(df_export, path, write_header)
 
 
-def optimise_regime_full(df_full, regimes, target_regime, current_lbs,
-                         lb_range, metric, min_trades):
+def backtest_continuous_regime(df, best_lbs, best_rrrs=None):
     """
-    Two-stage regime optimiser:
-      1) Coarse search in steps of 2 over lb_range for target_regime,
-         holding other regimes at current_lbs.
-      2) Pick best coarse lookback, then fine-tune by testing
-         best_lb - 1 and best_lb + 1.
-      3) Return the best (lb, rrr, metrics) tuple.
+    Continuous regime-switching backtest at given per-regime lookbacks and
+    target multiples. Nothing is chosen on `df`.
     """
-    import math
-    # Was: `global last_unfiltered_raw`. Moved to _runtime_state.
-
-    # helper: run one candidate lookback and return (val, lb, rrr, met) or None
-    def _evaluate(lb):
-        # 1) set candidate look-backs
-        cand_lbs = current_lbs.copy()
-        cand_lbs[target_regime] = lb
-
-        # 2) generate raw signals and parse
-        base = compute_indicators(df_full.copy(), DEFAULT_LB) if 'EMA_20' not in df_full else df_full.copy()
-        raw = create_regime_signals(base, cand_lbs, regimes)
-        _runtime_state['last_unfiltered_raw'] = raw.copy()
-        sig = parse_signals(raw, df_full['time'])
-
-        # 3) backtest (with or without RRR probe)
-        if not OPTIMIZE_RRR:
-            _, met, _, _, _ = backtest(base, sig)
-            rrr_used = None
-        else:
-            # probe at 5R
-            tp_old, flag_old = TP_PERCENTAGE, USE_TP
-            globals()['TP_PERCENTAGE'], globals()['USE_TP'] = 5 * SL_PERCENTAGE, True
-            trades_p, _, _, _, _ = backtest(base, sig)
-
-            # collect peak/close only for target_regime entries
-            peak_Rs, close_Rs = [], []
-            for side, ent, exi, *_ in trades_p:
-                if regimes.iloc[ent] != target_regime:
-                    continue
-                entry = base['close'].iloc[ent]
-                risk = entry * SL_PERCENTAGE / 100.0
-                is_long = (side == 'long') if LEGACY_SIDE_BUG else (side == 1)
-                if is_long:
-                    peak = base['high'].iloc[ent:exi+1].max()
-                    close = base['close'].iloc[exi]
-                    peak_Rs.append(min((peak - entry) / risk, 5.0))
-                    close_Rs.append((close - entry) / risk)
-                else:
-                    trough = base['low'].iloc[ent:exi+1].min()
-                    close = base['close'].iloc[exi]
-                    peak_Rs.append(min((entry - trough) / risk, 5.0))
-                    close_Rs.append((entry - close) / risk)
-
-            # choose best RRR if we have any trades
-            best_rrr_cand = None
-            if peak_Rs:
-                sums = {
-                    r: np.where(np.array(peak_Rs) >= r, r, close_Rs).sum()
-                    for r in range(1, 6)
-                }
-                best_rrr_cand = max(sums, key=sums.get)
-
-            # rerun full backtest with candidate RRR
-            if best_rrr_cand is not None:
-                globals()['TP_PERCENTAGE'], globals()['USE_TP'] = best_rrr_cand * SL_PERCENTAGE, True
-            _, met, _, _, _ = backtest(base, sig)
-            rrr_used = best_rrr_cand
-            if best_rrr_cand is not None:
-                met['RRR'] = best_rrr_cand
-
-            # restore TP settings
-            globals()['TP_PERCENTAGE'], globals()['USE_TP'] = tp_old, flag_old
-
-        # 4) filter by minimum trades
-        if met['Trades'] < min_trades:
-            return None
-
-        # 5) Drawdown constraint
-        if dd_constraint is not None and met['MaxDrawdown'] > dd_constraint:
-            return None
-
-        # 6) Compute value
-        val = -met[metric] if metric == 'MaxDrawdown' else met[metric]
-        return val, lb, met
-
-    # build full and coarse lookback lists
-    all_lbs = list(lb_range)
-    coarse_lbs = all_lbs[::2]
-
-    # Coarse pass
-    coarse_results = [res for lb in coarse_lbs if (res := _evaluate(lb)) is not None]
-
-
-    # Fallback if none
-    if not coarse_results:
-        raw_lb = current_lbs[target_regime]
-        print(f"No lookback for {target_regime} meets drawdown  {DRAWDOWN_CONSTRAINT}, using raw LB {raw_lb}")
-        # Recompute metrics at raw_lb
-        base = (compute_indicators(df_full.copy(), DEFAULT_LB)
-                if 'EMA_20' not in df_full else df_full.copy())
-        raw = create_regime_signals(base, current_lbs, regimes)
-        sig = parse_signals(raw, df_full['time'])
-        _, met_raw, *_ = backtest(base, sig)
-        return raw_lb, None, met_raw
-
-
-    # sort by val descending
-    coarse_results.sort(key=lambda x: x[0], reverse=True)
-    best_val, best_lb, best_rrr, best_met = coarse_results[0]
-
-    # 2) Fine pass: test neighbors of best_lb
-    idx = all_lbs.index(best_lb)
-    candidates = [(best_val, best_lb, best_rrr, best_met)]
-    for neighbor_idx in (idx - 1, idx + 1):
-        if 0 <= neighbor_idx < len(all_lbs):
-            res = _evaluate(all_lbs[neighbor_idx])
-            if res is not None:
-                candidates.append(res)
-
-    # pick the best overall
-    candidates.sort(key=lambda x: x[0], reverse=True)
-    _, final_lb, final_rrr, final_met = candidates[0]
-    return final_lb, final_rrr, final_met
-def backtest_continuous_regime(df, best_lbs):
-    """
-    Continuous regime-switching backtest with RRR applied exactly
-    as in optimiser().
-    """
-    # 1) compute EMAs once
-    dfi = df.copy()
-    for span in (20, 200, 900):
-        dfi[f'EMA_{span}'] = dfi['close'].ewm(span=span, adjust=False).mean()
-    for lb in set(best_lbs.values()):
-        if lb is not None:
-            dfi[f'EMA_{lb}'] = dfi['close'].ewm(span=lb, adjust=False).mean()
-
-    # 2) label regimes
+    dfi = compute_indicators(df, DEFAULT_LB)
     regimes = detect_regimes(dfi)
-
-    # 3) build full raw & filter
-    ema20    = dfi['EMA_20'].shift(1)
-    ema_lbs  = {r: dfi[f'EMA_{lb}'].shift(1) for r, lb in best_lbs.items()}
-    raw_full = np.zeros(len(dfi), dtype=np.int8)
-    for reg, lb in best_lbs.items():
-        m = regimes == reg
-        raw_full[m] = np.where(ema20[m] > ema_lbs[reg][m], 1, -1)
-    raw_full = filter_raw_signals(raw_full, regimes)
-
-    # 4) RRR optimisation on the full signal (exactly like optimiser)
-    if OPTIMIZE_RRR:
-        old_tp, old_flag = TP_PERCENTAGE, USE_TP
-        globals()['TP_PERCENTAGE'] = 5 * SL_PERCENTAGE
-        globals()['USE_TP']        = True
-
-        _runtime_state['last_unfiltered_raw'] = raw_full.copy()
-        trades_probe, _, _, _, _ = backtest(dfi, parse_signals(raw_full, dfi['time']))
-
-        # compute peak_Rs & close_Rs
-        peak_Rs, close_Rs = [], []
-        for side, e, x, _, _, *_ in trades_probe:
-            entry = dfi['close'].iloc[e]
-            risk  = entry * SL_PERCENTAGE/100
-            is_long = (side == 'long') if LEGACY_SIDE_BUG else (side == 1)
-            if is_long:
-                seg       = dfi['high'].iloc[e:x+1].values
-                peak_R    = (seg.max() - entry) / risk
-                close_R   = (dfi['close'].iloc[x] - entry) / risk
-            else:
-                seg       = dfi['low'].iloc[e:x+1].values
-                peak_R    = (entry - seg.min()) / risk
-                close_R   = (entry - dfi['close'].iloc[x]) / risk
-
-            peak_Rs.append(min(peak_R, 5.0))
-            close_Rs.append(close_R)
-
-        arr_peak  = np.array(peak_Rs)
-        arr_close = np.array(close_Rs)
-        sums = {
-            R: np.where(arr_peak>=R, float(R), arr_close).sum()
-            for R in range(1,6)
-        }
-        best_rrr = max(sums, key=sums.get)
-
-        # apply it
-        globals()['TP_PERCENTAGE'] = best_rrr * SL_PERCENTAGE
-        globals()['USE_TP']        = True
-
-        # restore after final backtest below
-    else:
-        best_rrr = None
-        old_tp, old_flag = TP_PERCENTAGE, USE_TP
-
-    # 5) final full-series backtest with RRR applied
-    _runtime_state['last_unfiltered_raw'] = raw_full.copy()
-    sig = parse_signals(raw_full, dfi['time'])
-    trades, metrics, eq_frac, rets, _ = backtest(dfi, sig)
-    if best_rrr is not None:
-        metrics['RRR'] = best_rrr
-
-    # restore globals
-    globals()['TP_PERCENTAGE'] = old_tp
-    globals()['USE_TP']        = old_flag
-
-
+    raw = create_regime_signals(df, best_lbs, regimes)
+    sig = filter_signals(parse_signals(raw, dfi['time']), regimes)
+    trades, metrics, eq_frac, rets, _ = backtest(
+        dfi, sig, tp_by_bar=_regime_targets(regimes, best_rrrs))
     return trades, metrics, eq_frac, rets
 
 def optimize_regimes_sequential(is_df, config: Optional[Config] = None):
     """
     Sequential per-regime LB optimisation with coarse/fine search (and optional
-    RRR optimisation). Iterates over `REGIME_LABELS` in order; on phase k the
+    target search; each target is backtested with the other regimes held at
+    their current lookback and target). Iterates over `REGIME_LABELS` in order; on phase k the
     LB for label k is searched while LBs for labels 0..k-1 are held at their
     previously chosen values and labels k+1.. are held at DEFAULT_LB.
     The return values are::
@@ -2500,29 +2286,26 @@ def _optimize_regimes_sequential_impl(is_df):
     import math
     # Was: `global last_unfiltered_raw`. Moved to _runtime_state.
 
-    dfi = is_df.copy()
-    dfi['EMA_20']  = is_df['close'].ewm(span=20,  adjust=False).mean()
-    dfi['EMA_200'] = is_df['close'].ewm(span=200, adjust=False).mean()
-    dfi['EMA_900'] = is_df['close'].ewm(span=900, adjust=False).mean()
+    dfi = compute_indicators(is_df, DEFAULT_LB)
     regimes = detect_regimes(dfi)
 
-    ema20 = dfi['EMA_20'].shift(1).values
-
+    # The default strategy crosses EMA(FAST_EMA_SPAN), so that span has no signal.
     lbs_candidates = [
         lb for lb in range(*LOOKBACK_RANGE)
         if lb != FAST_EMA_SPAN
     ]
-    slow_emas = {
-        lb: is_df['close'].ewm(span=lb, adjust=False).mean().shift(1).values
-        for lb in lbs_candidates
-    }
+    raw_by_lb = {lb: _strategy_signals(is_df, lb)
+                 for lb in {*lbs_candidates, DEFAULT_LB}}
 
+    trials = {}         # every distinct set of choices tried, for the overfitting report
     regs = list(REGIME_LABELS)
     best_lbs  = {r: DEFAULT_LB for r in regs}
     best_rrrs = {r: None       for r in regs}
 
     # Phase-by-phase search
     for reg in regs:
+        if not (regimes == reg).any():
+            continue                    # never seen in training: keep the defaults
         print(f" Phase: optimize {reg}")
 
         # helper to evaluate one lookback for this regime
@@ -2531,74 +2314,35 @@ def _optimize_regimes_sequential_impl(is_df):
             temp_lbs = best_lbs.copy()
             temp_lbs[reg] = lb
 
-            # construct raw signal array
-            raw = np.empty(len(dfi), dtype=np.int8)
-            for i, r in enumerate(regimes):
-                chosen_lb = temp_lbs[r]
-                raw[i]    = 1 if ema20[i] > slow_emas[chosen_lb][i] else -1
+            raw = _pick_by_regime(raw_by_lb, temp_lbs, regimes)
 
             _runtime_state['last_unfiltered_raw'] = None
             sig = parse_signals(raw, dfi['time'])
 
-            # backtest (with or without RRR probe)
-            if OPTIMIZE_RRR:
-                old_tp, old_tp_flag = TP_PERCENTAGE, USE_TP
-                globals()['TP_PERCENTAGE'] = 5 * SL_PERCENTAGE
-                globals()['USE_TP']        = True
+            # backtest (once per target multiple when the target is searched)
+            best = None
+            tried = {}
+            for rrr in (REGIME_RRR_MULTIPLES if OPTIMIZE_RRR else (None,)):
+                rrrs = {**best_rrrs, reg: rrr}
+                trades, met, _, rets, _ = backtest(dfi, sig, tp_by_bar=_regime_targets(regimes, rrrs))
+                if OVERFIT_REPORT:
+                    tried[tuple(temp_lbs.items()), tuple(rrrs.items())] = trades, rets
+                if best is None or met['ROI'] > best[1]['ROI']:
+                    best = rrr, met
+            rrr_used, met = best
+            if rrr_used is not None:
+                met['RRR'] = rrr_used
 
-                _runtime_state['last_unfiltered_raw'] = None
-                trades_p, _, _, _, _ = backtest(dfi, sig)
-
-                # collect peak/close R for this target regime
-                peak_Rs, close_Rs = [], []
-                for side, ent, exi, entry, exit_p, *_ in trades_p:
-                    if regimes.iloc[ent] != reg:
-                        continue
-                    risk = entry * SL_PERCENTAGE / 100.0
-                    is_long = (side == 'long') if LEGACY_SIDE_BUG else (side == 1)
-                    if is_long:
-                        seg = dfi['high'].iloc[ent:exi+1].values
-                        peak_Rs.append(min((seg.max() - entry) / risk, 5.0))
-                        close_Rs.append((exit_p - entry) / risk)
-                    else:
-                        seg = dfi['low'].iloc[ent:exi+1].values
-                        peak_Rs.append(min((entry - seg.min()) / risk, 5.0))
-                        close_Rs.append((entry - exit_p) / risk)
-
-                # choose best RRR if any trades
-                best_rrr_cand = None
-                if peak_Rs:
-                    arr_peak = np.array(peak_Rs)
-                    arr_close = np.array(close_Rs)
-                    sums = {
-                        r: np.where(arr_peak >= r, r, arr_close).sum()
-                        for r in range(1, 6)
-                    }
-                    best_rrr_cand = max(sums, key=sums.get)
-
-                # rerun backtest with chosen RRR
-                if best_rrr_cand is not None:
-                    globals()['TP_PERCENTAGE'] = best_rrr_cand * SL_PERCENTAGE
-                    globals()['USE_TP']        = True
-
-                _runtime_state['last_unfiltered_raw'] = None
-                trades, met, eq, rets, _ = backtest(dfi, sig)
-                if best_rrr_cand is not None:
-                    met['RRR'] = best_rrr_cand
-
-                # restore TP settings
-                globals()['TP_PERCENTAGE'] = old_tp
-                globals()['USE_TP']        = old_tp_flag
-
-                rrr_used = best_rrr_cand
-            else:
-                _runtime_state['last_unfiltered_raw'] = None
-                trades, met, eq, rets, _ = backtest(dfi, sig)
-                rrr_used = None
-
-            # skip too-few trades
+            # skip too-few trades and too-deep drawdowns
             if met['Trades'] < MIN_TRADES:
                 return None
+            if dd_constraint is not None and met['MaxDrawdown'] > dd_constraint:
+                return None
+
+            if OVERFIT_REPORT:
+                from backtester.dsr import sharpe_per_observation
+                for key, (trades, rets) in tried.items():
+                    trials[key] = sharpe_per_observation(rets), _bar_equity(dfi, trades, 0.0)
 
             # compute score (maximize)
             score = -met[OPT_METRIC] if OPT_METRIC == 'MaxDrawdown' else met[OPT_METRIC]
@@ -2639,6 +2383,12 @@ def _optimize_regimes_sequential_impl(is_df):
         rrr_info = f" | RRR={final_rrr}" if final_rrr is not None else ""
         print(f"{reg:>9} best LB = {final_lb} | {OPT_METRIC}: {final_met[OPT_METRIC]:.4f}{rrr_info}")
 
+    if trials:
+        # The report describes the first training window, so later windows
+        # do not replace it.
+        _runtime_state.setdefault('_first_regime_trials', (
+            [sharpe for sharpe, _ in trials.values()],
+            np.column_stack([equity for _, equity in trials.values()])))
     return best_lbs, best_rrrs
 signals_cache = {}
 
@@ -2665,6 +2415,8 @@ def _classic_single_run_impl(df):
     m2r = None
 
     signals_cache['mode'] = 'classic'   # <-- add this
+    for blocked in (blocked_regimes, blocked_directions, blocked_pairs):
+        blocked.clear()                 # nothing is blocked before the IS run
 
     if os.path.exists(EXPORT_PATH):
         _safe_remove_trade_csv(EXPORT_PATH)
@@ -2672,8 +2424,12 @@ def _classic_single_run_impl(df):
 
 
     N = len(df)
-    is_df  = df.iloc[N - OOS_CANDLES - BACKTEST_CANDLES : N - OOS_CANDLES].reset_index(drop=True)
-    oos_df = df.iloc[N - OOS_CANDLES : N].reset_index(drop=True)
+    test_start = _test_start(N)
+    if test_start > N - OOS_CANDLES:
+        print(f"Note: {N} bars are fewer than BACKTEST_CANDLES + OOS_CANDLES; "
+              f"testing on the {N - test_start} bars after the first training window.")
+    is_df  = df.iloc[test_start - BACKTEST_CANDLES : test_start].reset_index(drop=True)
+    oos_df = df.iloc[test_start : N].reset_index(drop=True)
 
     # ---------- RAW baseline (console-only) --------------------------------
     for tag, subset in [('IS-raw', is_df), ('OOS-raw', oos_df)]:
@@ -2695,8 +2451,7 @@ def _classic_single_run_impl(df):
         else:  # OOS-raw
             if USE_OOS2:
                 # split trades into OOS1 vs OOS2
-                o1 = [t for t in tr if t[2] < ORIGINAL_OOS]
-                o2 = [t for t in tr if t[2] >= ORIGINAL_OOS]
+                o1, o2 = _split_oos(tr, oos_df)
                 m1 = _metrics_from_trades(o1)
                 m2 = _metrics_from_trades(o2)
                 prettyprint('OOS1-raw', m1)
@@ -2731,7 +2486,7 @@ def _classic_single_run_impl(df):
 
         # 2) IS backtest by regime
         tr_is_reg, met_is_reg, eq_is_reg, rets_is_reg = \
-            backtest_continuous_regime(is_df, best_lbs)
+            backtest_continuous_regime(is_df, best_lbs, best_rrrs)
         print("\nIS-regime backtest")
         prettyprint('IS-reg', met_is_reg)
 
@@ -2761,12 +2516,11 @@ def _classic_single_run_impl(df):
                     print(f"    {r}: {', '.join(dirs)}")
 
         # 4) OOS backtest by regime
-        tr_oos_reg, met_oos_reg, eq_oos_reg, rets_oos_reg = backtest_continuous_regime(oos_df, best_lbs)
+        tr_oos_reg, met_oos_reg, eq_oos_reg, rets_oos_reg = backtest_continuous_regime(oos_df, best_lbs, best_rrrs)
         print("\nOOS-regime backtest")
         if USE_OOS2:
             # split into first vs. second window
-            o1r = [t for t in tr_oos_reg if t[2] < ORIGINAL_OOS]
-            o2r = [t for t in tr_oos_reg if t[2] >= ORIGINAL_OOS]
+            o1r, o2r = _split_oos(tr_oos_reg, oos_df)
             m1r = _metrics_from_trades(o1r)
             m2r = _metrics_from_trades(o2r)
             prettyprint('OOS1-reg', m1r)
@@ -2774,15 +2528,10 @@ def _classic_single_run_impl(df):
         else:
             prettyprint('OOS-reg', met_oos_reg)
 
-        # 5) count how many of those OOS trades exited in the first ORIGINAL_OOS bars
+        # 5) count how many of those OOS trades exited in OOS1
         if USE_OOS2:
-            n_oos1_trades = sum(
-                1
-                for side, ent, exit_i, *rest in tr_oos_reg
-                if exit_i < ORIGINAL_OOS
-            )
-            o1r = [t for t in tr_oos_reg if t[2] < ORIGINAL_OOS]
-            o2r = [t for t in tr_oos_reg if t[2] >= ORIGINAL_OOS]
+            o1r, o2r = _split_oos(tr_oos_reg, oos_df)
+            n_oos1_trades = len(o1r)
             if not USE_WFO:
                 export_trades(o1r, oos_df, 'EMA-crossover-regime', 'LB-regime', 'OOS1-reg', EXPORT_PATH, first_export)
                 export_trades(o2r, oos_df, 'EMA-crossover-regime', 'LB-regime', 'OOS2-reg', EXPORT_PATH, first_export)
@@ -2792,10 +2541,9 @@ def _classic_single_run_impl(df):
                 export_trades(tr_oos_reg, oos_df, 'EMA-crossover-regime', 'LB-regime', 'OOS-reg', EXPORT_PATH, first_export)
 
         # 6) build equity for plotting
+        # 1) offset OOS so it starts where IS left off
+        eq_baseline_oos = eq_oos_reg + (eq_is_reg[-1] - 1)
         if PRINT_EQUITY_CURVE:
-            # 1) offset OOS so it starts where IS left off
-            offset = eq_is_reg[-1] - 1
-            eq_baseline_oos = eq_oos_reg + offset
             # 2) stitch IS + OOS into one curve
             eq_baseline = np.concatenate((eq_is_reg, eq_baseline_oos))
         else:
@@ -2807,6 +2555,7 @@ def _classic_single_run_impl(df):
         signals_cache['is_df']    = is_df
         signals_cache['oos_df']   = oos_df
         signals_cache['best_lbs'] = best_lbs
+        signals_cache['best_rrrs'] = best_rrrs
 
         # 7) compute trade-based splits
         split1 = len(eq_is_reg) - 1
@@ -2860,9 +2609,9 @@ def _classic_single_run_impl(df):
 
         dfi_is_opt = compute_indicators(is_df, best_lb)
         raw_is_opt = create_raw_signals(dfi_is_opt, best_lb)
-        raw_is_opt = filter_raw_signals(raw_is_opt, None)
         sig_is_opt = parse_signals(raw_is_opt, dfi_is_opt['time'])
         tr_is_opt, met_is_opt, eq_is_opt, rets_is_opt, _ = backtest(dfi_is_opt, sig_is_opt)
+        evaluate_filters(tr_is_opt, rets_is_opt)     # directions to block from here on
 
         globals()['TP_PERCENTAGE'] = tp_old
         globals()['USE_TP']        = tp_flag_old
@@ -2875,8 +2624,7 @@ def _classic_single_run_impl(df):
 
         dfo_opt     = compute_indicators(oos_df, best_lb)
         raw_tmp     = create_raw_signals(dfo_opt, best_lb)
-        raw_tmp     = filter_raw_signals(raw_tmp, None)
-        sig_oos_opt = parse_signals(raw_tmp, dfo_opt['time'])
+        sig_oos_opt = filter_signals(parse_signals(raw_tmp, dfo_opt['time']))
         tr_oos_opt, met_oos_opt, eq_oos_opt, rets_oos_opt, _ = backtest(dfo_opt, sig_oos_opt)
         if best_rrr is not None:
             met_oos_opt['RRR'] = best_rrr
@@ -2889,15 +2637,14 @@ def _classic_single_run_impl(df):
 
         # split into OOS1 vs OOS2
         if USE_OOS2:
-            o1 = [t for t in tr_oos_opt if t[2] < ORIGINAL_OOS]
-            o2 = [t for t in tr_oos_opt if t[2] >= ORIGINAL_OOS]
+            o1, o2 = _split_oos(tr_oos_opt, oos_df)
             n_oos1_trades = len(o1)
 
             m1 = _metrics_from_trades(o1)
             m2 = _metrics_from_trades(o2)
-            print(f"\nOOS1 back-test (first {ORIGINAL_OOS} bars, LB{best_lb})")
+            print(f"\nOOS1 back-test (first {_oos1_bars(oos_df)} bars, LB{best_lb})")
             prettyprint('OOS1-opt', m1, best_lb)
-            print(f"\nOOS2 back-test (last {ORIGINAL_OOS} bars, LB{best_lb})")
+            print(f"\nOOS2 back-test (last {len(oos_df) - _oos1_bars(oos_df)} bars, LB{best_lb})")
             prettyprint('OOS2-opt', m2, best_lb)
             if not USE_WFO:
                 export_trades(o1, dfo_opt,
@@ -2987,11 +2734,7 @@ def _classic_single_run_impl(df):
 
     # count raw OOS-1 trades
     if USE_OOS2:
-        n_oos1_trades = sum(
-            1
-            for side, ent, exit_i, *rest in tr_oos_raw
-            if exit_i < ORIGINAL_OOS
-        )
+        n_oos1_trades = len(_split_oos(tr_oos_raw, oos_df)[0])
     else:
         n_oos1_trades = None
 
@@ -3012,7 +2755,7 @@ def _classic_single_run_impl(df):
 
 
 # 11. WALK-FORWARD (only windows)
-def _run_wfo_window(is_df, oos_df, lb, window_tag, regimes_is, regimes_oos, rb_scenarios, export_is=False, best_lbs=None):
+def _run_wfo_window(is_df, oos_df, lb, window_tag, regimes_is, regimes_oos, rb_scenarios, export_is=False, best_lbs=None, rrr=None, best_rrrs=None):
     """
     Backtest a single WFO window (IS + OOS), optionally with robustness tweaks.
 
@@ -3021,25 +2764,29 @@ def _run_wfo_window(is_df, oos_df, lb, window_tag, regimes_is, regimes_oos, rb_s
     used for the whole window. The WFO walk cadence (window boundaries) is
     decided by the caller and is *not* affected by regime changes, only the
     per-bar choice of LB inside the window changes.
+
+    `rrr` is the target multiple chosen on the training bars; it applies to
+    every run of the window. `None` keeps the configured target. In regime
+    mode `best_rrrs` holds one multiple per regime instead.
     """
     use_regime = best_lbs is not None
 
     def _run_segment(df_seg, lb_use, regimes_seg, drift=False, best_lbs_seg=None):
         if best_lbs_seg is not None:
-            dfi = df_seg.copy()
-            for span in (20, 200, 900):
-                dfi[f'EMA_{span}'] = dfi['close'].ewm(span=span, adjust=False).mean()
-            for lb_v in {v for v in best_lbs_seg.values() if v is not None}:
-                dfi[f'EMA_{lb_v}'] = dfi['close'].ewm(span=lb_v, adjust=False).mean()
-            raw = create_regime_signals(dfi, best_lbs_seg, regimes_seg)
+            dfi = compute_indicators(df_seg, DEFAULT_LB)
+            raw = create_regime_signals(df_seg, best_lbs_seg, regimes_seg)
         else:
             dfi = compute_indicators(df_seg.copy(), lb_use)
             raw = create_raw_signals(dfi, lb_use)
-        raw = filter_raw_signals(raw, regimes_seg)
-        sig = parse_signals(raw, dfi['time'])
+        sig = filter_signals(parse_signals(raw, dfi['time']), regimes_seg)
         if drift:
             sig = drift_entries(sig)
-        return backtest(dfi, sig)
+        tp = _regime_targets(regimes_seg, best_rrrs) if use_regime else None
+        with _target(rrr):
+            res = backtest(dfi, sig, tp_by_bar=tp)
+        if rrr is not None:
+            res[1]['RRR'] = rrr
+        return res
 
     bs_lbs = best_lbs if use_regime else None
     lb_tag = (",".join(f"{r}:{v}" for r, v in best_lbs.items() if v is not None)
@@ -3085,7 +2832,9 @@ def _run_wfo_window(is_df, oos_df, lb, window_tag, regimes_is, regimes_oos, rb_s
         oos_work = inject_news_candles(oos_df.copy()) if news_on else oos_df
 
         if use_regime:
-            lb_rb_dict = {r: (max(1, v + rng.choice([-1, 1])) if (var_on and v is not None) else v)
+            # one move, shared by every label
+            offset     = rng.choice([-1, 1]) if var_on else 0
+            lb_rb_dict = {r: (max(1, v + offset) if v is not None else v)
                           for r, v in best_lbs.items()}
             lb_rb_tag = ",".join(f"{r}:{v}" for r, v in lb_rb_dict.items() if v is not None)
             try:
@@ -3163,11 +2912,48 @@ def _validate_wfo_window(n):
             raise ValueError("expanding WFO requires WFO_TRIGGER_VAL > 0")
 
 
+def _test_start(n):
+    """First bar of the test period: the last OOS_CANDLES bars, or everything
+    after the first training window when the data is shorter than that."""
+    if n <= BACKTEST_CANDLES:
+        raise ValueError(
+            f"not enough data: {n} bars, but the first training window alone "
+            f"needs {BACKTEST_CANDLES}; use a longer file or reduce "
+            "BACKTEST_CANDLES"
+        )
+    return max(n - OOS_CANDLES, BACKTEST_CANDLES)
+
+
+def _oos1_bars(oos_df):
+    """Length of the first of the two test windows of USE_OOS2."""
+    return len(oos_df) // 2
+
+
+def _oos1(oos_df):
+    """The bars the stress tests run on: OOS1, which is the whole test period
+    unless USE_OOS2 splits it."""
+    return oos_df.iloc[:_oos1_bars(oos_df)] if USE_OOS2 else oos_df
+
+
+def _split_oos(trades, oos_df):
+    """Trades that closed in OOS1 and in OOS2."""
+    split = _oos1_bars(oos_df)
+    return [t for t in trades if t[2] < split], [t for t in trades if t[2] >= split]
+
+
 def _wfo_is_start(cur_start, first_is_start):
     """Return the IS left edge for the configured training-window mode."""
     if WFO_WINDOW_MODE == "expanding":
         return first_is_start
     return cur_start - BACKTEST_CANDLES
+
+
+def _trade_window_end(cur_start, trades, n):
+    """End of a window that lasts WFO_TRIGGER_VAL trades: the bar after the
+    last of them closes, or the end of the data if fewer remain."""
+    if len(trades) < WFO_TRIGGER_VAL:
+        return n
+    return min(cur_start + int(trades[WFO_TRIGGER_VAL - 1][2]) + 1, n)
 
 
 def _build_rb_scenarios():
@@ -3204,7 +2990,7 @@ def _walk_forward_regime_path(df, met_is_baseline, eq_is_baseline, rb_scenarios)
     # OOS bar; the WFO test/train boundaries are NOT shifted by regime changes.
     if True:  # preserved for diff-minimisation against pre-#5 source
         n           = len(df)
-        start_total = n - OOS_CANDLES
+        start_total = _test_start(n)
         first_is_start = start_total - BACKTEST_CANDLES
         cur_start   = start_total
         window_no   = 1
@@ -3220,19 +3006,16 @@ def _walk_forward_regime_path(df, met_is_baseline, eq_is_baseline, rb_scenarios)
         # one-shot evaluate_filters on the very first IS window (identical to
         # the legacy behaviour, but anchored to the WFO IS window not a regime
         # stretch). This matters when FILTER_REGIMES / FILTER_DIRECTIONS is on.
-        is_start_init = max(0, first_is_start)
+        is_start_init = first_is_start
         is_df_init    = df.iloc[is_start_init:start_total].reset_index(drop=True)
         regimes_init  = regimes_full.iloc[is_start_init:start_total].reset_index(drop=True)
-        initial_lbs, _ = optimize_regimes_sequential(is_df_init)
+        initial_lbs, initial_rrrs = optimize_regimes_sequential(is_df_init)
         if initial_lbs and any(v is not None for v in initial_lbs.values()):
-            dfi_init = is_df_init.copy()
-            for span in (20, 200, 900):
-                dfi_init[f'EMA_{span}'] = dfi_init['close'].ewm(span=span, adjust=False).mean()
-            for lb_v in {v for v in initial_lbs.values() if v is not None}:
-                dfi_init[f'EMA_{lb_v}'] = dfi_init['close'].ewm(span=lb_v, adjust=False).mean()
-            raw_init = create_regime_signals(dfi_init, initial_lbs, regimes_init)
+            dfi_init = compute_indicators(is_df_init, DEFAULT_LB)
+            raw_init = create_regime_signals(is_df_init, initial_lbs, regimes_init)
             sig_init = parse_signals(raw_init, dfi_init['time'])
-            tr_init, _, _, rets_init, _ = backtest(dfi_init, sig_init)
+            tr_init, _, _, rets_init, _ = backtest(
+                dfi_init, sig_init, tp_by_bar=_regime_targets(regimes_init, initial_rrrs))
             evaluate_filters(tr_init, rets_init, regimes_init)
 
         while cur_start < n:
@@ -3242,39 +3025,31 @@ def _walk_forward_regime_path(df, met_is_baseline, eq_is_baseline, rb_scenarios)
             else:   # by trade-count
                 is_win_start_p = _wfo_is_start(cur_start, first_is_start)
                 is_df_p        = df.iloc[is_win_start_p:cur_start].reset_index(drop=True)
-                best_lbs_p, _  = optimize_regimes_sequential(is_df_p)
+                best_lbs_p, best_rrrs_p = optimize_regimes_sequential(is_df_p)
                 if not best_lbs_p or all(v is None for v in best_lbs_p.values()):
                     break
                 dfo_p     = df.iloc[cur_start:n].reset_index(drop=True)
                 regimes_p = regimes_full.iloc[cur_start:n].reset_index(drop=True)
-                dfi_p = dfo_p.copy()
-                for span in (20, 200, 900):
-                    dfi_p[f'EMA_{span}'] = dfi_p['close'].ewm(span=span, adjust=False).mean()
-                for lb_v in {v for v in best_lbs_p.values() if v is not None}:
-                    dfi_p[f'EMA_{lb_v}'] = dfi_p['close'].ewm(span=lb_v, adjust=False).mean()
-                raw_p = create_regime_signals(dfi_p, best_lbs_p, regimes_p)
-                raw_p = filter_raw_signals(raw_p, regimes_p)
-                sig_p = parse_signals(raw_p, dfi_p['time'])
-                tr_p, _, _, _, _ = backtest(dfi_p, sig_p)
-                if not tr_p:
-                    cur_end = n
-                else:
-                    idx     = min(WFO_TRIGGER_VAL, len(tr_p)) - 1
-                    cur_end = min(cur_start + tr_p[idx][2] + 1, n)
+                dfi_p = compute_indicators(dfo_p, DEFAULT_LB)
+                raw_p = create_regime_signals(dfo_p, best_lbs_p, regimes_p)
+                sig_p = filter_signals(parse_signals(raw_p, dfi_p['time']), regimes_p)
+                tr_p, _, _, _, _ = backtest(
+                    dfi_p, sig_p, tp_by_bar=_regime_targets(regimes_p, best_rrrs_p))
+                cur_end = _trade_window_end(cur_start, tr_p, n)
 
             # --- IS slice + per-regime optimisation -----------------------
             is_win_start = _wfo_is_start(cur_start, first_is_start)
             is_df_roll   = df.iloc[is_win_start:cur_start].reset_index(drop=True)
             regimes_is   = regimes_full.iloc[is_win_start:cur_start].reset_index(drop=True)
 
-            best_lbs, _  = optimize_regimes_sequential(is_df_roll)
+            best_lbs, best_rrrs = optimize_regimes_sequential(is_df_roll)
             if not best_lbs or all(v is None for v in best_lbs.values()):
                 break
             if EMIT_OPT_SURFACE:
                 import backtester as _bt2
                 from backtester import opt_surface as _osf
                 _hdr = not os.path.exists(_osf._surface_path(EXPORT_PATH, _osf._resolve_format()))
-                _osf.emit_surface_regime(_bt2, is_df_roll, best_lbs,
+                _osf.emit_surface_regime(_bt2, is_df_roll, best_lbs, best_rrrs,
                                          f"{window_no:02d}", write_header=_hdr)
 
             # --- OOS slice with regime-rotated signals --------------------
@@ -3289,6 +3064,7 @@ def _walk_forward_regime_path(df, met_is_baseline, eq_is_baseline, rb_scenarios)
                 rb_scenarios=rb_scenarios,
                 export_is=(window_no == 1),
                 best_lbs=best_lbs,
+                best_rrrs=best_rrrs,
             )
             if eq_is_first is None:
                 eq_is_first = eq_is_window
@@ -3325,7 +3101,7 @@ def _walk_forward_default_path(df, met_is_baseline, eq_is_baseline, rb_scenarios
     body unchanged from the pre-refactor branch."""
     # ===== 2.  WFO **without** regime segmentation =========================
     n           = len(df)
-    start_total = n - OOS_CANDLES
+    start_total = _test_start(n)
     first_is_start = start_total - BACKTEST_CANDLES
     cur_start   = start_total
     window_no   = 1
@@ -3341,24 +3117,20 @@ def _walk_forward_default_path(df, met_is_baseline, eq_is_baseline, rb_scenarios
         else:   # by trade-count
             is_win_start = _wfo_is_start(cur_start, first_is_start)
             is_df_roll   = df.iloc[is_win_start:cur_start].reset_index(drop=True)
-            lb_roll, _   = optimiser(is_df_roll, range(*LOOKBACK_RANGE), OPT_METRIC, MIN_TRADES)
+            lb_roll, met_roll = optimiser(is_df_roll, range(*LOOKBACK_RANGE), OPT_METRIC, MIN_TRADES)
             if not lb_roll:
                 break
             dfo_tmp      = df.iloc[cur_start:n].reset_index(drop=True)
             raw_tmp      = create_raw_signals(compute_indicators(dfo_tmp, lb_roll), lb_roll)
-            raw_tmp      = filter_raw_signals(raw_tmp, None)          # just dirs
-            sig_tmp      = parse_signals(raw_tmp, dfo_tmp['time'])
-            tr_tmp, _, _, _, _ = backtest(dfo_tmp, sig_tmp)
-            if not tr_tmp:
-                cur_end = n
-            else:
-                idx     = min(WFO_TRIGGER_VAL, len(tr_tmp)) - 1
-                cur_end = min(cur_start + tr_tmp[idx][2] + 1, n)
+            sig_tmp      = filter_signals(parse_signals(raw_tmp, dfo_tmp['time']))
+            with _target(met_roll.get('RRR')):
+                tr_tmp, _, _, _, _ = backtest(dfo_tmp, sig_tmp)
+            cur_end = _trade_window_end(cur_start, tr_tmp, n)
 
         # --- configured IS window, followed by current OOS ----------------
         is_win_start = _wfo_is_start(cur_start, first_is_start)
         is_df_roll   = df.iloc[is_win_start:cur_start].reset_index(drop=True)
-        lb_roll, _   = optimiser(is_df_roll, range(*LOOKBACK_RANGE), OPT_METRIC, MIN_TRADES)
+        lb_roll, met_roll = optimiser(is_df_roll, range(*LOOKBACK_RANGE), OPT_METRIC, MIN_TRADES)
         if not lb_roll:
             break
         if EMIT_OPT_SURFACE:
@@ -3374,7 +3146,8 @@ def _walk_forward_default_path(df, met_is_baseline, eq_is_baseline, rb_scenarios
             regimes_is=None,
             regimes_oos=None,
             rb_scenarios=rb_scenarios,
-            export_is=(window_no == 1)  # only export IS for first WFO window
+            export_is=(window_no == 1),  # only export IS for first WFO window
+            rrr=met_roll.get('RRR'),
         )
         if eq_is_first is None:
             eq_is_first = eq_is_window
@@ -3420,7 +3193,7 @@ orchestrator.register(
 )
 
 
-def inject_news_candles(df: pd.DataFrame, seed: int | None = None) -> pd.DataFrame:
+def inject_news_candles(df: pd.DataFrame, seed: int | None = NEWS_INJECTION_SEED) -> pd.DataFrame:
     """Return **new** DataFrame where every 5001000 bars a burst of 12 candles
     gets oversized wicks (25 average true range of the previous 100 bars).
     Open/Close stay unchanged; only High/Low are stretched.
@@ -3486,8 +3259,9 @@ def _apply_news_injection_impl():
 
     df_mod = inject_news_candles(signals_cache['df'].copy())
     N      = len(df_mod)
-    is_df  = df_mod.iloc[N - OOS_CANDLES - BACKTEST_CANDLES : N - OOS_CANDLES].reset_index(drop=True)
-    oos_df = df_mod.iloc[N - OOS_CANDLES : N].reset_index(drop=True)
+    test_start = _test_start(N)
+    is_df  = df_mod.iloc[test_start - BACKTEST_CANDLES : test_start].reset_index(drop=True)
+    oos_df = _oos1(df_mod.iloc[test_start : N]).reset_index(drop=True)
 
     # === Classic optimisation path =======================================
     if signals_cache.get('mode') == 'classic':
@@ -3503,15 +3277,13 @@ def _apply_news_injection_impl():
         # IS
         dfi = compute_indicators(is_df.copy(), best_lb)
         raw = create_raw_signals(dfi, best_lb)
-        raw = filter_raw_signals(raw, None)
-        sig = parse_signals(raw, dfi['time'])
+        sig = filter_signals(parse_signals(raw, dfi['time']))
         _, met_is_rb, eq_is_rb, _, _ = backtest(dfi, sig)
 
         # OOS
         dfo = compute_indicators(oos_df.copy(), best_lb)
         raw = create_raw_signals(dfo, best_lb)
-        raw = filter_raw_signals(raw, None)
-        sig = parse_signals(raw, dfo['time'])
+        sig = filter_signals(parse_signals(raw, dfo['time']))
         _, met_oos_rb, eq_oos_rb, _, _ = backtest(dfo, sig)
 
         eq_baseline_rb = np.concatenate((eq_is_rb, eq_oos_rb + (eq_is_rb[-1] - 1)))
@@ -3523,10 +3295,11 @@ def _apply_news_injection_impl():
     # === Regimesegmentation path ========================================
     else:
         best_lbs = signals_cache['best_lbs']
+        best_rrrs = signals_cache['best_rrrs']
         # IS
-        _, met_is_rb, eq_is_rb, _   = backtest_continuous_regime(is_df.copy(),  best_lbs)
+        _, met_is_rb, eq_is_rb, _   = backtest_continuous_regime(is_df.copy(),  best_lbs, best_rrrs)
         # OOS
-        _, met_oos_rb, eq_oos_rb, _ = backtest_continuous_regime(oos_df.copy(), best_lbs)
+        _, met_oos_rb, eq_oos_rb, _ = backtest_continuous_regime(oos_df.copy(), best_lbs, best_rrrs)
         eq_baseline_rb = np.concatenate((eq_is_rb, eq_oos_rb + (eq_is_rb[-1] - 1)))
 
     return {
@@ -3579,8 +3352,9 @@ def apply_combined_robustness(
 
     # split IS / OOS --------------------------------------------------------
     N      = len(df_work)
-    is_df  = df_work.iloc[N - BACKTEST_CANDLES - OOS_CANDLES : N - OOS_CANDLES].reset_index(drop=True)
-    oos_df = df_work.iloc[N - OOS_CANDLES : N].reset_index(drop=True)
+    test_start = _test_start(N)
+    is_df  = df_work.iloc[test_start - BACKTEST_CANDLES : test_start].reset_index(drop=True)
+    oos_df = _oos1(df_work.iloc[test_start : N]).reset_index(drop=True)
 
     # 2) fee / slippage shock ---------------------------------------------
     fee_old, slip_old = FEE_PCT, SLIPPAGE_PCT
@@ -3610,16 +3384,14 @@ def apply_combined_robustness(
 
         # ---------- IS -----------------------------------------------
         dfi = compute_indicators(is_df.copy(), lb_use)
-        raw = filter_raw_signals(create_raw_signals(dfi, lb_use), None)
-        sig = parse_signals(raw, dfi['time'])
+        sig = filter_signals(parse_signals(create_raw_signals(dfi, lb_use), dfi['time']))
         if drift:
             sig = drift_entries(sig)
         _, met_is_rb, eq_is_rb, _, _ = backtest(dfi, sig)
 
         # ---------- OOS ----------------------------------------------
         dfo = compute_indicators(oos_df.copy(), lb_use)
-        raw = filter_raw_signals(create_raw_signals(dfo, lb_use), None)
-        sig = parse_signals(raw, dfo['time'])
+        sig = filter_signals(parse_signals(create_raw_signals(dfo, lb_use), dfo['time']))
         if drift:
             sig = drift_entries(sig)
         _, met_oos_rb, eq_oos_rb, _, _ = backtest(dfo, sig)
@@ -3631,12 +3403,15 @@ def apply_combined_robustness(
         base_lbs = signals_cache['best_lbs'].copy()
         lbs_use  = base_lbs
         if variance:
-            lbs_use = {r: max(1, lb + rng.choice([-1, 1])) for r, lb in base_lbs.items()}
+            offset  = rng.choice([-1, 1])     # one move, shared by every label
+            lbs_use = {r: lb if lb is None else max(1, lb + offset)
+                       for r, lb in base_lbs.items()}
+        best_rrrs = signals_cache['best_rrrs']
 
         # IS
-        _, met_is_rb, eq_is_rb, _   = backtest_continuous_regime(is_df.copy(),  lbs_use)
+        _, met_is_rb, eq_is_rb, _   = backtest_continuous_regime(is_df.copy(),  lbs_use, best_rrrs)
         # OOS
-        _, met_oos_rb, eq_oos_rb, _ = backtest_continuous_regime(oos_df.copy(), lbs_use)
+        _, met_oos_rb, eq_oos_rb, _ = backtest_continuous_regime(oos_df.copy(), lbs_use, best_rrrs)
 
     # 4) restore globals ----------------------------------------------------
     globals()['FEE_PCT']      = fee_old
@@ -3705,13 +3480,6 @@ def run_robustness_tests():
         if fee_mult == 1 and slip_mult == 1 and not news_on and not drift_on and not var_on:
             return None
 
-        # if we've doubled OOS_CANDLES, shrink it back so robustness only hits OOS1
-        if USE_OOS2:
-            old_oos = OOS_CANDLES
-            globals()['OOS_CANDLES'] = ORIGINAL_OOS
-        else:
-            old_oos = None
-
         parts = []
         if fee_mult > 1: parts.append('Fee')
         if slip_mult>1:  parts.append('Slippage')
@@ -3728,10 +3496,6 @@ def run_robustness_tests():
             drift=drift_on,
             variance=var_on
         )
-
-        # restore full OOS window for plotting & WFO
-        if old_oos is not None:
-            globals()['OOS_CANDLES'] = old_oos
 
         prettyprint(f"{label} IS",  res['met_is_rb'])
         prettyprint(f"{label} OOS1", res['met_oos_rb'])
@@ -3803,6 +3567,7 @@ def _main_impl():
     df = load_ohlc(CSV_FILE)
 
     df = age_dataset(df, AGE_DATASET)
+    _test_start(len(df))
 
     if USE_WFO:
         _validate_wfo_window(len(df))
@@ -3816,6 +3581,8 @@ def _main_impl():
     # instead of stale-N.
     if OVERFIT_REPORT:
         _runtime_state.pop('_last_trial_sharpes', None)
+        _runtime_state.pop('_last_trial_equity', None)
+        _runtime_state.pop('_first_regime_trials', None)
 
     # 1) baseline run
     base = classic_single_run(df)
@@ -3824,6 +3591,7 @@ def _main_impl():
     # overwrite the side-channel. Canonical "strategies tried" set.
     _overfit_trials = list(_runtime_state.get('_last_trial_sharpes', [])) \
         if OVERFIT_REPORT else []
+    _overfit_equity = _runtime_state.get('_last_trial_equity')
     signals_cache['df'] = df.copy()
 
     # 1.a) print baseline metrics
@@ -3863,12 +3631,15 @@ def _main_impl():
         # chosen Sharpe is recomputed FROM oos_rets inside emit() in the
         # Bailey-LdP mean/std convention (NOT the engine's scaled met_is).
         if OVERFIT_REPORT:
+            if USE_REGIME_SEG:      # the walk-forward used the regime search
+                _overfit_trials, _overfit_equity = _runtime_state.get(
+                    '_first_regime_trials', ([], None))
             from backtester import overfit_report
             overfit_report.emit(
                 trial_sharpes=_overfit_trials,
                 oos_returns=oos_rets,
                 sharpe_mode=SHARPE_MODE,
-                equity_matrix=_runtime_state.get('_overfit_equity_matrix'),
+                equity_matrix=_overfit_equity,
             )
         # Plot baseline and WFO + robustness
         if PRINT_EQUITY_CURVE:

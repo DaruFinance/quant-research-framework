@@ -8,13 +8,13 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Binder](https://mybinder.org/badge_logo.svg)](https://mybinder.org/v2/gh/DaruFinance/quant-research-framework/main?filepath=examples%2Fnotebook%2Fwalkthrough.ipynb)
 
-**The readable reference half of a dual-engine walk-forward backtester.** Strict no-look-ahead, walk-forward optimization (WFO), robustness stress tests, realism controls (fees, slippage, funding, SL/TP), Monte Carlo diagnostics, and overfitting statistics (DSR/PSR/MinTRL/MinBTL, PBO/CSCV). A [Rust port](https://github.com/DaruFinance/quant-research-framework-rs) reproduces this engine's metrics to within `1e-3`, checked in CI on every push.
+**The readable reference half of a dual-engine walk-forward backtester.** Strict no-look-ahead, walk-forward optimization (WFO), robustness stress tests, realism controls (fees, slippage, funding, SL/TP), Monte Carlo diagnostics, and overfitting statistics (DSR/PSR/MinTRL/MinBTL, PBO/CSCV). A [Rust port](https://github.com/DaruFinance/quant-research-framework-rs) reproduces this engine's metrics to within `1e-9`, checked in CI on every push.
 
 It answers one question: *does an apparent edge survive out-of-sample evaluation under realistic frictions, or is it just fitting the past?*
 
 ## Two engines, one spec
 
-This repository is the **Python reference**, the readable specification. A separate **Rust port** re-implements it for speed, and a parity oracle runs both on identical input, asserting the metrics agree within `1e-3`. If the port drifts from this reference, CI goes red: the correctness claim is *enforced, not asserted*. Current measurements and their exact boundaries are [reported below](#performance).
+This repository is the **Python reference**, the readable specification. A separate **Rust port** re-implements it for speed, and a parity oracle runs both on identical input, asserting the metrics agree within `1e-9`. If the port drifts from this reference, CI goes red: the correctness claim is *enforced, not asserted*. Current measurements and their exact boundaries are [reported below](#performance).
 
 ```
                 ┌────────────────────────────────────────────────┐
@@ -31,7 +31,7 @@ This repository is the **Python reference**, the readable specification. A separ
                                 ▼                ▼
                 ┌────────────────────────────────────────────────┐
                 │              parity oracle  (CI)               │
-                │      tools/parity_*.py  ·  assert |Δ| ≤ 1e-3   │
+                │      tools/parity_*.py  ·  assert |Δ| ≤ 1e-9   │
                 │   default 56/56 · regime+WFO 98/98 · fx 56/56  │
                 └────────────────────────┬───────────────────────┘
                                          │
@@ -52,7 +52,7 @@ make repro
 [FAIL] buggy (deliberate close.shift(-5) peek): 4 of 400 bars affected by post-bar-400 pollution; first leak at bar 395, last at bar 398.
 ```
 
-The cross-engine parity surfaces (Python vs Rust: 56/56 · 98/98 · 56/56 metric points at `1e-3`) are driven from the [Rust port repo](https://github.com/DaruFinance/quant-research-framework-rs); run `make parity` there.
+The cross-engine parity surfaces (Python vs Rust: 56/56 · 98/98 · 56/56 metric points at `1e-9`) are driven from the [Rust port repo](https://github.com/DaruFinance/quant-research-framework-rs); run `make parity` there.
 
 ## What this is / what it isn't
 
@@ -90,6 +90,8 @@ $env:BT_CSV = "data/SOLUSDT_1h.csv"; python -m backtester
 No data download is required. The bundled Binance spot fixture contains 53,182
 hourly OHLCV bars, from SOLUSDT's first available bar on 2020-08-11 06:00 UTC
 through 2026-09-05 23:00 UTC, and the run prints the IS / OOS / walk-forward metrics.
+That is shorter than the default 10,000 training plus 90,000 test bars, so the
+run tests on every bar after the first training window and prints a note.
 
 To download another market:
 
@@ -210,9 +212,12 @@ See [`examples/README.md`](examples/README.md) for the full contract and `exampl
   `backtest_candles` remains the initial IS length. The engine rejects expanding
   runs whose data cannot hold the initial IS plus the OOS span.
 - Aggregated WFO performance curve + replication checks
-- **WFO + regime segmentation**: WFO walks its standard cadence; the
-  per-regime LB just rotates inside each window, fixed in v0.2.0 (was
-  previously re-anchoring the IS window on every regime change).
+- **Target search**: with `OPTIMIZE_RRR` on, every lookback is backtested with
+  targets of 1, 2 and 3 times the stop (1 to 5 in regime mode), costs
+  included, and the best net result is kept. A window trades the target found
+  in its own training bars.
+- **WFO + regime segmentation**: windows keep their usual cadence; inside a
+  window each bar uses the lookback of its regime.
 
 ### Optimization metric
 
@@ -232,15 +237,24 @@ implementation for panel research.
 ### Realism Controls
 - Configurable **fees** and **slippage** on entry/exit
 - Optional **funding fees** for crypto at scheduled UTC times
-- Optional **stop-loss / take-profit** with intrabar checks (high/low)
-- **Forex mode** (`FOREX_MODE`): pip-based risk units (auto-detects JPY
-  pip size), no funding fees, R-denominated PnL. Off by default.
+- Optional **stop-loss / take-profit** with intrabar checks (high/low).
+  Orders at a bar's open are executed first, then the levels are checked on
+  the position held for the rest of that bar, its entry bar included. If the
+  bar opens beyond the stop the fill is the open; a target passed at the open
+  fills at the target. If both levels fall inside one bar the stop is taken.
+- **Forex mode** (`FOREX_MODE`): the stop, target
+  and slippage are distances in pips, results are in R (one R is the loss at
+  the stop distance), and there is no funding. The defaults are a 30-pip stop
+  and a 90-pip target. Fees stay a percentage of the position, 0.02 % per side
+  by default; set them to your broker's cost. Change the distances
+  with `FOREX_SL_PIPS` and `FOREX_TP_PIPS`, or in code with
+  `Config(forex_sl_pips=..., forex_tp_pips=...).with_forex()`. The pip size is
+  0.01 for JPY files and 0.0001 otherwise. Off by default.
 - **Session mode** (`TRADE_SESSIONS`): restricts trading to a NY-time
   window (`SESSION_START`, `SESSION_END`); positions are force-closed on
   the last in-session bar of each day.
-- **Second OOS split** (`USE_OOS2`): doubles the OOS window so the
-  framework can score the strategy on two contiguous OOS blocks
-  (OOS1 + OOS2) for an extra layer of out-of-sample evidence.
+- **Second OOS split** (`USE_OOS2`): doubles the test period, reports its two
+  halves (OOS1, OOS2) separately and runs the stress tests on OOS1.
 
 ### Regime segmentation
 - 3-regime EMA-based detector by default (Uptrend / Downtrend / Ranging)
@@ -248,7 +262,9 @@ implementation for panel research.
   `detect_regimes(df) -> pd.Series` to plug in any analytic or ML-based
   detector. See [`examples/regime_custom/`](examples/regime_custom) for
   three demos (vol2, vol4, ml5).
-- Per-regime LB optimisation, OOS LB rotation, optional regime/direction
+- Each bar trades your strategy at the lookback chosen for its regime, and
+  each trade keeps the target of the regime it was opened in; both are chosen
+  on training bars. Optional regime/direction
   filters (`FILTER_REGIMES`, `FILTER_DIRECTIONS`).
 
 ### ML-driven strategies
@@ -306,7 +322,7 @@ A 1-to-1 Rust port of this backtester is available at
 [**DaruFinance/quant-research-framework-rs**](https://github.com/DaruFinance/quant-research-framework-rs).
 Same strategy logic, same metrics, same WFO/robustness pipeline. The
 Rust port reproduces every IS/OOS/baseline/optimised/WFO metric line
-within `1e-3` relative tolerance against this Python reference on three
+within `1e-9` relative tolerance against this Python reference on three
 independent surfaces:
 
 - **Default config (56/56 metric points)**: verified by
@@ -318,17 +334,17 @@ independent surfaces:
   [`tools/parity_forex.py`](https://github.com/DaruFinance/quant-research-framework-rs/blob/main/tools/parity_forex.py).
 
 These three are the original parity surfaces; v0.6.0 adds more (volume, shared
-indicators, IS-surface, overfitting statistics). Maximum observed relative
-deviation on the default surfaces is below `5e-5` (the metric ledger's `%.4f`
-print precision floor), 20× tighter than the declared `1e-3` tolerance. We
-avoid the term *byte-identical* for the cross-language axis: parity there is
-tolerance-bounded by construction, not bit-equality, and is enforced
-continuously by the `parity_*.py` suite in CI.
+indicators, IS-surface, overfitting statistics). `tools/exact_parity.py` in
+the Rust repository compares every ledger column of 18 runs at full precision;
+on the machine used for the last release check the largest difference was 0.
+The limit is 1e-9 and not 0 because another compiler or processor may round
+differently. The `parity_*.py` suite enforces it in CI.
 
 Cross-*architecture* parity, by contrast, **is** byte-identical. The Rust
 port compiled for `aarch64-unknown-linux-gnu` reproduces every printed
 metric digit exactly against committed x86_64 goldens, across all six
-bundled datasets (194 metric lines each, 1,164 in total), gated in CI by
+bundled datasets (954 metric lines in total; files shorter than the
+default windows have fewer walk-forward stages), gated in CI by
 [`tools/parity_arch.py`](https://github.com/DaruFinance/quant-research-framework-rs/blob/main/tools/parity_arch.py)
 on an x86_64 drift guard, a QEMU aarch64 run, and a native ARM runner.
 
@@ -341,12 +357,13 @@ and persisted ledgers are included; Rust compilation is excluded.
 
 | Engine | Wall | User + sys | Peak RSS |
 |---|---:|---:|---:|
-| Python reference | 112.37 s | 109.60 s | 287.37 MiB |
-| Rust port | 7.20 s | 5.54 s | 10.75 MiB |
+| Python reference | 58.87 s | 56.17 s | 291.72 MiB |
+| Rust port | 7.59 s | 5.86 s | 10.25 MiB |
 
-This single batch observed 15.61 times less wall time and 26.73 times less
-peak memory for Rust. All ten ledger row counts matched, and the largest
-deterministic metric difference was `6.67e-14`. This is one observation under
+Each figure is the median of five runs on a computer shared with other work.
+By these medians Rust took 7.76 times less wall time and 28.46 times less peak
+memory; the wall-time ratio of single runs was 6.8 to 7.9. All ten ledger
+row counts matched, and the largest metric difference was `1.81e-13`. This is
 the stated workload, not a general speed guarantee.
 
 A separate matched execution test compares QRF, vectorbt and Backtesting.py
@@ -371,8 +388,8 @@ not (verified against primary docs as of 2026-04):
 
 The **combination** is the contribution: WFO + per-regime LB + strict
 no-look-ahead enforced by ledger-level invariant tests + a Python
-reference and Rust port whose metric outputs agree within $10^{-3}$
-relative tolerance on every validated surface, enforced continuously by the
+reference and Rust port whose metric outputs agree within $10^{-9}$
+relative tolerance on the main engine, enforced continuously by the
 `parity_*.py` harness suite in CI. Each cell individually exists somewhere; no
 other framework ships the whole bundle.
 

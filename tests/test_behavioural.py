@@ -165,6 +165,8 @@ def test_news_injection_perturbs_bars():
     diff_low  = (df["low"] - perturbed["low"]).abs()
     assert (diff_high.sum() + diff_low.sum()) > 0, \
         "inject_news_candles produced an identical bar series, injection broken?"
+    pd.testing.assert_frame_equal(bt.inject_news_candles(df.copy()),
+                                  bt.inject_news_candles(df.copy()))
     # OHLC invariants must still hold post-injection.
     assert (perturbed["high"] >= perturbed[["open", "close"]].max(axis=1)).all()
     assert (perturbed["low"]  <= perturbed[["open", "close"]].min(axis=1)).all()

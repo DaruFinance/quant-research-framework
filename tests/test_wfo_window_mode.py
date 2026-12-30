@@ -173,3 +173,92 @@ def test_future_bar_pollution_cannot_change_completed_window(
         current_oos.loc[13_000:, column] *= 11.0
     current, _ = run(current_oos, f"current-{use_regime}")
     assert original[0][0] == current[0][0]
+
+
+def _windows(monkeypatch, tmp_path, df, **settings):
+    """Bar positions of every (training, test) window, without the search."""
+    df = df.assign(pos=np.arange(len(df)))
+    seen = []
+
+    def record(is_df, oos_df, lb, **_):
+        seen.append((is_df["pos"].tolist(), oos_df["pos"].tolist()))
+        return [], {}, np.array([1.0]), {}
+
+    monkeypatch.setattr(bt, "optimiser", lambda *a, **k: (50, {}))
+    monkeypatch.setattr(bt, "_run_wfo_window", record)
+    cfg = bt.Config(export_path=str(tmp_path / "w.csv"), **settings)
+    bt.walk_forward(df, None, np.array([1.0]), config=cfg)
+    return seen
+
+
+def test_default_windows_on_the_bundled_file_test_each_bar_once(monkeypatch, tmp_path):
+    """The bundled file is shorter than BACKTEST_CANDLES + OOS_CANDLES."""
+    df = bt.load_ohlc(str(REAL_SOL))
+    n = len(df)
+    assert n < 100_000
+    seen = _windows(monkeypatch, tmp_path, df,
+                    backtest_candles=10_000, oos_candles=90_000)
+    assert [i for _, test in seen for i in test] == list(range(10_000, n))
+    for train, test in seen:
+        assert train == list(range(test[0] - 10_000, test[0]))
+
+
+def test_windows_are_the_last_oos_candles_when_the_file_is_long_enough(monkeypatch, tmp_path):
+    df = bt.load_ohlc(str(REAL_SOL))
+    n = len(df)
+    seen = _windows(monkeypatch, tmp_path, df,
+                    backtest_candles=10_000, oos_candles=20_000)
+    assert [i for _, test in seen for i in test] == list(range(n - 20_000, n))
+
+
+def test_baseline_split_uses_the_same_test_start(monkeypatch, tmp_path):
+    df = bt.load_ohlc(str(REAL_SOL)).iloc[:12_000].reset_index(drop=True)
+    lengths = []
+    original = bt.compute_indicators
+
+    class Stop(Exception):
+        pass
+
+    def record(frame, lb):
+        lengths.append((frame["time"].iloc[0], frame["time"].iloc[-1], len(frame)))
+        if len(lengths) == 2:
+            raise Stop
+        return original(frame, lb)
+
+    monkeypatch.setattr(bt, "compute_indicators", record)
+    cfg = bt.Config(export_path=str(tmp_path / "b.csv"), print_equity_curve=False,
+                    backtest_candles=10_000, oos_candles=90_000)
+    with pytest.raises(Stop):
+        bt.classic_single_run(df, config=cfg)
+    t = df["time"]
+    assert lengths == [(t.iloc[0], t.iloc[9_999], 10_000),
+                       (t.iloc[10_000], t.iloc[11_999], 2_000)]
+
+
+def test_too_little_data_for_one_training_window_is_an_error(monkeypatch, tmp_path):
+    df = bt.load_ohlc(str(REAL_SOL)).iloc[:10_000].reset_index(drop=True)
+    with pytest.raises(ValueError, match="not enough data: 10000 bars"):
+        _windows(monkeypatch, tmp_path, df,
+                 backtest_candles=10_000, oos_candles=90_000)
+
+
+def test_trade_count_windows_end_only_when_the_count_is_reached(monkeypatch, tmp_path):
+    """With fewer trades left than the trigger, the window runs to the end."""
+    df = bt.load_ohlc(str(REAL_SOL)).iloc[:16_000].reset_index(drop=True)
+    settings = dict(backtest_candles=10_000, oos_candles=6_000,
+                    wfo_trigger_mode="trades", wfo_trigger_val=25)
+    seen = _windows(monkeypatch, tmp_path, df, **settings)
+    assert [i for _, test in seen for i in test] == list(range(10_000, 16_000))
+    assert len(seen) > 3
+    for _, test in seen:
+        part = df.iloc[test].reset_index(drop=True)
+        dfi = bt.compute_indicators(part, 50)
+        sig = bt.parse_signals(bt.create_raw_signals(dfi, 50), dfi["time"])
+        with bt.with_config(bt.Config(**settings)):   # the settings of the walk
+            trades = bt.backtest(dfi, sig)[0]
+        # The 25th trade closes on the window's last bar. A reversal there may
+        # also open one more position.
+        if test[-1] < len(df) - 1:
+            assert trades[24][2] == len(part) - 1
+        else:
+            assert len(trades) <= 26
